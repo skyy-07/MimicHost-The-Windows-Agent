@@ -27,6 +27,7 @@ import math
 from dataclasses import dataclass
 
 import numpy as np
+from numpy.typing import NDArray
 
 from mimichost.models import Comparison
 
@@ -42,7 +43,10 @@ __all__ = [
 ]
 
 
-def _as_array(xs: list[float] | np.ndarray) -> np.ndarray:
+_FloatArray = NDArray[np.float64]
+
+
+def _as_array(xs: list[float] | _FloatArray) -> _FloatArray:
     arr = np.asarray(xs, dtype=float)
     arr = arr[np.isfinite(arr)]
     return np.sort(arr)
@@ -63,7 +67,7 @@ def kolmogorov_sf(lam: float) -> float:
     return min(1.0, max(0.0, total))
 
 
-def ks_2samp(a: list[float] | np.ndarray, b: list[float] | np.ndarray) -> tuple[float, float]:
+def ks_2samp(a: list[float] | _FloatArray, b: list[float] | _FloatArray) -> tuple[float, float]:
     """Return ``(statistic, p_value)`` for the two-sample KS test."""
     x = _as_array(a)
     y = _as_array(b)
@@ -79,7 +83,7 @@ def ks_2samp(a: list[float] | np.ndarray, b: list[float] | np.ndarray) -> tuple[
     return d, kolmogorov_sf(lam)
 
 
-def wasserstein_1(a: list[float] | np.ndarray, b: list[float] | np.ndarray) -> float:
+def wasserstein_1(a: list[float] | _FloatArray, b: list[float] | _FloatArray) -> float:
     """Exact 1-D Wasserstein-1 distance between empirical distributions.
 
     The ECDF is a step function, so the integral of ``|F_a - F_b|`` is a sum
@@ -102,7 +106,7 @@ def wasserstein_1(a: list[float] | np.ndarray, b: list[float] | np.ndarray) -> f
     return float(np.sum(np.abs(cdf_x - cdf_y) * widths))
 
 
-def pooled_iqr(a: np.ndarray, b: np.ndarray) -> float:
+def pooled_iqr(a: _FloatArray, b: _FloatArray) -> float:
     """Inter-quartile range of the pooled sample, floored to avoid /0."""
     pooled = np.concatenate([a, b])
     if pooled.size < 4:
@@ -114,14 +118,14 @@ def pooled_iqr(a: np.ndarray, b: np.ndarray) -> float:
     return max(iqr, 1e-9)
 
 
-def scale_estimate(a: np.ndarray, b: np.ndarray) -> float:
+def scale_estimate(a: _FloatArray, b: _FloatArray) -> float:
     """Within-group spread used to standardise the distance.
 
     Pooling two separated samples inflates the IQR and makes a large shift
     look small.  Averaging the two groups' own IQRs keeps the scale stable
     whether the distributions overlap or not.
     """
-    def _iqr(xs: np.ndarray) -> float:
+    def _iqr(xs: _FloatArray) -> float:
         if xs.size < 4:
             return float(np.ptp(xs)) if xs.size else 0.0
         q1, q3 = np.percentile(xs, [25, 75])
@@ -139,14 +143,14 @@ class _Stats:
     median: float
 
 
-def _stats(x: np.ndarray) -> _Stats:
+def _stats(x: _FloatArray) -> _Stats:
     return _Stats(len(x), float(np.median(x)) if len(x) else float("nan"))
 
 
 def compare(
     feature: str,
-    reference: list[float] | np.ndarray,
-    candidate: list[float] | np.ndarray,
+    reference: list[float] | _FloatArray,
+    candidate: list[float] | _FloatArray,
 ) -> Comparison:
     """Compare a candidate distribution against a reference (human) one."""
     ref = _as_array(reference)
