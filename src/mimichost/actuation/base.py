@@ -1,0 +1,340 @@
+"""Actuation backends and timeline replay.
+
+The core never touches the operating system directly.  It emits a
+:class:`RunPlan`; a backend replays it.  Three implementations exist:
+
+* :class:`DryRunBackend` — records the commands, changes nothing.  Used by
+  tests, CI and the dashboard's preview mode.
+* :class:`AgentBackend` — streams commands to the Windows agent over the
+  loopback protocol.
+* :class:`RecordingBackend` — wraps another backend and writes everything to
+  a JSONL trace for evidence and debugging.
+
+Replay lives here rather than in the agent because the timeline is a
+*simulation* artefact: the agent's job is to execute individual input
+primitives as fast as possible, and pacing belongs to the model that produced
+the timing in the first place.
+"""
+
+from __future__ import annotations
+
+import json
+import socket
+import time
+from abc import ABC, abstractmethod
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from mimichost.actuation.protocol import PROTOCOL_VERSION, AgentError, Reply, Request
+from mimichost.models import InputEvent, InputKind, Persona, RunPlan
+
+__all__ = [
+    "ActuationBackend",
+    "AgentBackend",
+    "BackendStats",
+    "DryRunBackend",
+    "RecordingBackend",
+    "SafetyPolicy",
+    "replay_plan",
+]
+
+
+# --------------------------------------------------------------------------- #
+# Safety
+# --------------------------------------------------------------------------- #
+
+
+@dataclass(frozen=True)
+class SafetyPolicy:
+    """Guard rails that every armed run must satisfy.
+
+    Default-deny on process launches is intentional: a simulation engine that
+    can start any binary is a liability, not a tool.
+    """
+
+    allowed_executables: frozenset[str] = frozenset()
+    max_duration_s: float = 8 * 3600.0
+    max_events: int = 500_000
+    allow_launch: bool = False
+    kill_switch: Path | None = None
+
+    def check_launch(self, executable: str) -> None:
+        if not self.allow_launch:
+            raise PermissionError("process launching is disabled by the safety policy")
+        name = executable.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        if name not in self.allowed_executables:
+            raise PermissionError(f"{name!r} is not in the allow-list: {sorted(self.allowed_executables)}")
+
+    def check_aborted(self) -> None:
+        if self.kill_switch is not None and self.kill_switch.exists():
+            raise KeyboardInterrupt("kill switch file present")
+
+    def validate_plan(self, plan: RunPlan) -> None:
+        if plan.duration_s > self.max_duration_s:
+            raise ValueError(f"plan duration {plan.duration_s:.0f}s exceeds policy limit")
+        if len(plan.inputs) > self.max_events:
+            raise ValueError(f"plan has {len(plan.inputs)} events, policy limit {self.max_events}")
+
+
+# --------------------------------------------------------------------------- #
+# Base
+# --------------------------------------------------------------------------- #
+
+
+@dataclass
+class BackendStats:
+    commands: int = 0
+    moves: int = 0
+    clicks: int = 0
+    keys: int = 0
+    launches: int = 0
+    wall_seconds: float = 0.0
+    errors: list[str] = field(default_factory=list)
+
+
+class ActuationBackend(ABC):
+    """Minimal command surface shared by every backend."""
+
+    def __init__(self) -> None:
+        self.stats = BackendStats()
+
+    # -- primitives --------------------------------------------------------
+    @abstractmethod
+    def execute(self, op: str, **args: Any) -> dict[str, Any]: ...
+
+    def move(self, x: float, y: float) -> dict[str, Any]:
+        self.stats.moves += 1
+        return self.execute("move", x=x, y=y)
+
+    def button(self, button: str, down: bool, x: float | None = None, y: float | None = None) -> dict[str, Any]:
+        self.stats.clicks += 1
+        return self.execute("button", button=button, down=down, x=x, y=y)
+
+    def wheel(self, delta: int) -> dict[str, Any]:
+        return self.execute("wheel", delta=delta)
+
+    def key(self, key: str, down: bool) -> dict[str, Any]:
+        self.stats.keys += 1
+        return self.execute("key", key=key, down=down)
+
+    def launch(self, executable: str, arguments: str = "") -> dict[str, Any]:
+        self.stats.launches += 1
+        return self.execute("launch", executable=executable, arguments=arguments)
+
+    def focus(self, match: str) -> dict[str, Any]:
+        return self.execute("focus", match=match)
+
+    def close(self) -> None:
+        return None
+
+    def __enter__(self) -> ActuationBackend:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+# --------------------------------------------------------------------------- #
+# Dry run
+# --------------------------------------------------------------------------- #
+
+
+class DryRunBackend(ActuationBackend):
+    """Record commands without touching the machine."""
+
+    def __init__(self, *, pace: bool = False) -> None:
+        super().__init__()
+        self.pace = pace
+        self.log: list[dict[str, Any]] = []
+        self._last = time.monotonic()
+
+    def execute(self, op: str, **args: Any) -> dict[str, Any]:
+        self.stats.commands += 1
+        entry = {"t": round(time.monotonic() - self._last, 4), "op": op, **args}
+        self.log.append(entry)
+        return {"recorded": True, "index": len(self.log) - 1}
+
+
+# --------------------------------------------------------------------------- #
+# Recording wrapper
+# --------------------------------------------------------------------------- #
+
+
+class RecordingBackend(ActuationBackend):
+    """Transparent wrapper that appends every command to a JSONL file."""
+
+    def __init__(self, inner: ActuationBackend, path: str | Path) -> None:
+        super().__init__()
+        self.inner = inner
+        self.path = Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self._fh = self.path.open("a", encoding="utf-8")
+
+    def execute(self, op: str, **args: Any) -> dict[str, Any]:
+        self._fh.write(json.dumps({"op": op, **args}, default=str) + "\n")
+        self._fh.flush()
+        return self.inner.execute(op, **args)
+
+    def close(self) -> None:
+        self._fh.close()
+        self.inner.close()
+
+
+# --------------------------------------------------------------------------- #
+# Windows agent client
+# --------------------------------------------------------------------------- #
+
+
+class AgentBackend(ActuationBackend):
+    """Talk to ``MimicHost.Agent`` over loopback TCP."""
+
+    def __init__(
+        self,
+        host: str = "127.0.0.1",
+        port: int = 8787,
+        *,
+        token: str | None = None,
+        timeout: float = 10.0,
+    ) -> None:
+        super().__init__()
+        self._sock = socket.create_connection((host, port), timeout=timeout)
+        self._sock.settimeout(timeout)
+        self._fh = self._sock.makefile("rwb")
+        self._next_id = 1
+        self._token = token
+        info = self.call("hello", version=PROTOCOL_VERSION, token=token)
+        self.info = info
+        self._capabilities = set(info.get("capabilities", []))
+
+    # -- transport ---------------------------------------------------------
+    def call(self, op: str, **args: Any) -> dict[str, Any]:
+        req = Request(self._next_id, op, args)
+        self._next_id += 1
+        self._fh.write(req.encode())
+        self._fh.flush()
+        line = self._fh.readline()
+        if not line:
+            raise AgentError("agent closed the connection")
+        reply = Reply.decode(line)
+        if reply.id != req.id:
+            raise AgentError(f"reply id mismatch: expected {req.id}, got {reply.id}")
+        try:
+            return reply.raise_for_status()
+        except AgentError as exc:
+            self.stats.errors.append(str(exc))
+            raise
+
+    def execute(self, op: str, **args: Any) -> dict[str, Any]:
+        self.stats.commands += 1
+        return self.call(op, **args)
+
+    def close(self) -> None:
+        try:
+            self._fh.close()
+        finally:
+            self._sock.close()
+
+
+# --------------------------------------------------------------------------- #
+# Replay
+# --------------------------------------------------------------------------- #
+
+#: The typing model emits control characters directly; the agent speaks
+#: logical key names.  Normalise at the protocol boundary so the kinematics
+#: layer stays independent of any particular platform.
+_KEY_ALIASES: dict[str, str] = {
+    " ": "space",
+    "\n": "enter",
+    "\r": "enter",
+    "\t": "tab",
+    "\b": "backspace",
+}
+
+
+def _normalise_key(name: str) -> str:
+    return _KEY_ALIASES.get(name, name)
+
+
+def replay_plan(
+    plan: RunPlan,
+    backend: ActuationBackend,
+    *,
+    persona: Persona | None = None,
+    speed: float = 1.0,
+    policy: SafetyPolicy | None = None,
+    on_event: Callable[[InputEvent, int], None] | None = None,
+) -> BackendStats:
+    """Replay a plan through ``backend`` at ``speed`` x real time.
+
+    ``speed <= 0`` replays as fast as possible (useful with the dry-run
+    backend).  Returns the backend's counters.
+    """
+    if policy is not None:
+        policy.validate_plan(plan)
+    if speed < 0:
+        raise ValueError("speed must be >= 0")
+
+    started = time.monotonic()
+    app_execs = _app_executables(persona)
+
+    for index, ev in enumerate(plan.inputs):
+        if policy is not None:
+            policy.check_aborted()
+        if speed > 0:
+            target = started + (ev.t_ms / 1000.0) / speed
+            delay = target - time.monotonic()
+            if delay > 0:
+                time.sleep(delay)
+        try:
+            _dispatch(backend, ev, app_execs, policy)
+        except PermissionError as exc:
+            backend.stats.errors.append(str(exc))
+        finally:
+            if on_event is not None:
+                on_event(ev, index)
+
+    backend.stats.wall_seconds = time.monotonic() - started
+    return backend.stats
+
+
+def _app_executables(persona: Persona | None) -> dict[str, str]:
+    if persona is None:
+        return {}
+    return {
+        app.kind.value: app.executable
+        for app in persona.apps
+    }
+
+
+def _dispatch(
+    backend: ActuationBackend,
+    ev: InputEvent,
+    app_execs: dict[str, str],
+    policy: SafetyPolicy | None,
+) -> None:
+    if ev.kind is InputKind.MOUSE_MOVE:
+        if ev.x is not None and ev.y is not None:
+            backend.move(ev.x, ev.y)
+    elif ev.kind in (InputKind.MOUSE_DOWN, InputKind.MOUSE_UP):
+        backend.button(
+            ev.button or "left",
+            ev.kind is InputKind.MOUSE_DOWN,
+            ev.x,
+            ev.y,
+        )
+    elif ev.kind is InputKind.WHEEL:
+        backend.wheel(ev.wheel_delta or 0)
+    elif ev.kind in (InputKind.KEY_DOWN, InputKind.KEY_UP):
+        backend.key(_normalise_key(ev.key or ""), ev.kind is InputKind.KEY_DOWN)
+    elif ev.kind is InputKind.APP_LAUNCH:
+        exe = app_execs.get(ev.app or "")
+        if exe and policy is not None:
+            policy.check_launch(exe)
+        if exe:
+            backend.launch(exe)
+    elif ev.kind is InputKind.APP_SWITCH:
+        exe = app_execs.get(ev.app or "")
+        if exe:
+            backend.focus(exe.replace("/", "\\").rsplit("\\", 1)[-1])

@@ -1,0 +1,68 @@
+[build-system]
+requires = ["setuptools>=69", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mimichost"
+version = "0.1.0"
+description = "Neuromorphic Windows telemetry and persona simulation engine for cyber ranges"
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "Apache-2.0" }
+authors = [{ name = "MimicHost Engineering" }]
+keywords = ["cyber-range", "simulation", "telemetry", "human-factors", "sysmon"]
+classifiers = [
+  "Development Status :: 3 - Alpha",
+  "Intended Audience :: Information Technology",
+  "License :: OSI Approved :: Apache Software License",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Topic :: Security",
+]
+
+dependencies = [
+  "numpy>=1.26",
+  "pydantic>=2.6",
+  "typer>=0.12",
+  "rich>=13.7",
+]
+
+[project.optional-dependencies]
+ui = ["fastapi>=0.110", "uvicorn>=0.29"]
+analytics = ["duckdb>=1.0"]
+windows = ["pywin32>=306; sys_platform == 'win32'", "python-evtx>=0.7; sys_platform == 'win32'"]
+dev = ["pytest>=8.0", "pytest-cov>=5.0", "ruff>=0.5", "mypy>=1.10"]
+all = ["mimichost[ui,analytics,dev]"]
+
+[project.scripts]
+mimichost = "mimichost.cli:app"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+mimichost = ["server/static/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["error::DeprecationWarning:mimichost.*"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "RUF"]
+# RUF001: the UI and docs use en dashes deliberately.
+ignore = ["E501", "RUF001"]
+
+[tool.ruff.lint.per-file-ignores]
+# Typer's documented CLI style puts typer.Option() in defaults.
+"src/mimichost/cli.py" = ["B008"]
+
+[tool.mypy]
+python_version = "3.10"
+strict = true
+ignore_missing_imports = true

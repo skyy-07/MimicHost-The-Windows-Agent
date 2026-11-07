@@ -1,0 +1,49 @@
+namespace MimicHost.Agent;
+
+/// <summary>
+/// Agent-side guard rails.  The Python side has its own policy; this one is
+/// the last line of defence and assumes the Python side may be wrong.
+/// </summary>
+public sealed class AgentPolicy
+{
+    public bool AllowLaunch { get; init; }
+    public HashSet<string> Allowed { get; init; } = new(StringComparer.OrdinalIgnoreCase);
+    public bool SpoofParent { get; init; }
+    public string? Token { get; init; }
+    public bool AllowRemoteBind { get; init; }
+    public TimeSpan MaxSession { get; init; } = TimeSpan.FromHours(10);
+
+    public static AgentPolicy DenyAll { get; } = new();
+
+    public string? ValidateLaunch(string executable)
+    {
+        if (!AllowLaunch)
+        {
+            return "process launching is disabled (start the agent with --allow-launch)";
+        }
+
+        string name = executable.Replace('/', '\\');
+        int slash = name.LastIndexOf('\\');
+        if (slash >= 0) name = name[(slash + 1)..];
+
+        if (Allowed.Count == 0)
+        {
+            return "no executables are allow-listed";
+        }
+
+        if (!Allowed.Contains(name))
+        {
+            return $"'{name}' is not allow-listed";
+        }
+
+        return null;
+    }
+
+    public string? ValidateToken(string? presented)
+    {
+        if (string.IsNullOrEmpty(Token)) return null;
+        return string.Equals(Token, presented, StringComparison.Ordinal)
+            ? null
+            : "invalid handshake token";
+    }
+}

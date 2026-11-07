@@ -1,0 +1,193 @@
+using System.Runtime.InteropServices;
+
+namespace MimicHost.Agent.Input;
+
+/// <summary>
+/// Optional hardware-level backend built on the Interception driver
+/// (github.com/oblitum/Interception).
+///
+/// Input is injected below the Win32 message layer, so applications and
+/// filters see it as originating from a HID device rather than from
+/// <c>SendInput</c>.  Use cases that legitimately need this include
+/// applications that deliberately ignore synthetic input (some games, some
+/// remote-console tools) and cyber-range agents whose realism depends on
+/// indistinguishable HID provenance.
+///
+/// Requirements, all of which are the operator's responsibility:
+///   * install the signed Interception driver,
+///   * place interception.dll next to the agent binary,
+///   * run with whatever privilege the driver demands on that host.
+///
+/// If any of that is missing the constructor fails and the caller falls back
+/// to <see cref="SendInputBackend"/>.  Nothing here attempts to hide from, or
+/// interfere with, endpoint security products.
+/// </summary>
+public sealed class InterceptionBackend : IInputBackend
+{
+    private const int InterceptionKeyboard = 1;
+    private const int InterceptionMouse = 11;
+
+    private const ushort KeyDown = 0x00;
+    private const ushort KeyUpFlag = 0x01;
+    private const ushort KeyE0 = 0x02;
+
+    private const ushort MouseLeftDown = 0x001;
+    private const ushort MouseLeftUp = 0x002;
+    private const ushort MouseRightDown = 0x004;
+    private const ushort MouseRightUp = 0x008;
+    private const ushort MouseMiddleDown = 0x010;
+    private const ushort MouseMiddleUp = 0x020;
+    private const ushort MouseWheelFlag = 0x400;
+    private const ushort MouseMoveRelative = 0x000;
+    private const ushort MouseMoveAbsolute = 0x001;
+
+    private IntPtr _context;
+    private int _lastX;
+    private int _lastY;
+
+    public InterceptionBackend()
+    {
+        _context = interception_create_context();
+        if (_context == IntPtr.Zero)
+        {
+            throw new InvalidOperationException(
+                "Interception driver context could not be created. " +
+                "Is the driver installed and interception.dll present?");
+        }
+        // Sending does not require a receive filter.  Installing a filter is
+        // only necessary when the agent also consumes real device events,
+        // which it deliberately does not do.
+    }
+
+    public string Name => "interception";
+    public bool SupportsHardwareLevel => true;
+
+    public void Move(int x, int y)
+    {
+        // Interception absolute coordinates span the primary screen 0..65535.
+        int nx = (int)Math.Clamp(x * 65535L / Math.Max(1, GetSystemMetrics(0) - 1), 0, 65535);
+        int ny = (int)Math.Clamp(y * 65535L / Math.Max(1, GetSystemMetrics(1) - 1), 0, 65535);
+
+        var stroke = new InterceptionStroke
+        {
+            type = InterceptionMouse,
+            code = MouseMoveAbsolute,
+            state = 0,
+            x = nx,
+            y = ny,
+            rolling = 0,
+        };
+        Send(ref stroke);
+        _lastX = x;
+        _lastY = y;
+    }
+
+    public void Button(string button, bool down)
+    {
+        ushort code = (button.ToLowerInvariant(), down) switch
+        {
+            ("left", true) => MouseLeftDown,
+            ("left", false) => MouseLeftUp,
+            ("right", true) => MouseRightDown,
+            ("right", false) => MouseRightUp,
+            ("middle", true) => MouseMiddleDown,
+            ("middle", false) => MouseMiddleUp,
+            _ => throw new ArgumentException($"unknown button '{button}'"),
+        };
+        var stroke = new InterceptionStroke { type = InterceptionMouse, code = code };
+        Send(ref stroke);
+    }
+
+    public void Wheel(int delta)
+    {
+        var stroke = new InterceptionStroke
+        {
+            type = InterceptionMouse,
+            code = MouseWheelFlag,
+            state = 0,
+            rolling = (short)(delta / 120),
+        };
+        Send(ref stroke);
+    }
+
+    public void Key(string key, bool down)
+    {
+        if (!KeyMap.TryResolve(key, out ushort vk, out bool extended))
+        {
+            throw new ArgumentException($"unmapped key '{key}'");
+        }
+
+        ushort scan = (ushort)MapVirtualKey(vk, 0);
+        var stroke = new InterceptionStroke
+        {
+            type = InterceptionKeyboard,
+            code = scan,
+            state = (ushort)((down ? KeyDown : KeyUpFlag) | (extended ? KeyE0 : 0)),
+        };
+        Send(ref stroke);
+    }
+
+    public void Text(string text)
+    {
+        // Driver-level Unicode is not exposed; replay logical keys instead.
+        foreach (char ch in text)
+        {
+            string name = ch.ToString();
+            if (KeyMap.TryResolve(name, out _, out _))
+            {
+                Key(name, true);
+                Key(name, false);
+            }
+        }
+    }
+
+    private void Send(ref InterceptionStroke stroke)
+    {
+        // The device handle for the first keyboard/mouse is numerically the
+        // same as the stroke type (INTERCEPTION_KEYBOARD(0) == 1,
+        // INTERCEPTION_MOUSE(0) == 11), which is why stroke.type can be used
+        // here.  interception_send signature:
+        //   int interception_send(context, device, const stroke *, nstroke)
+        uint sent = interception_send(_context, stroke.type, ref stroke, 1);
+        if (sent != 1)
+        {
+            throw new InvalidOperationException("interception_send rejected the stroke");
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_context != IntPtr.Zero)
+        {
+            interception_destroy_context(_context);
+            _context = IntPtr.Zero;
+        }
+    }
+
+    [StructLayout(LayoutKind.Explicit)]
+    private struct InterceptionStroke
+    {
+        [FieldOffset(0)] public ushort type;
+        [FieldOffset(2)] public ushort code;
+        [FieldOffset(4)] public ushort state;
+        [FieldOffset(8)] public uint information;
+        [FieldOffset(8)] public short rolling;
+        [FieldOffset(12)] public int x;
+        [FieldOffset(16)] public int y;
+    }
+
+    [DllImport("interception.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern IntPtr interception_create_context();
+
+    [DllImport("interception.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern void interception_destroy_context(IntPtr context);
+
+    [DllImport("interception.dll", CallingConvention = CallingConvention.Cdecl)]
+    private static extern uint interception_send(IntPtr context, int device, ref InterceptionStroke stroke, uint n);
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
+
+    [DllImport("user32.dll")]
+    private static extern uint MapVirtualKey(uint uCode, uint uMapType);
+}

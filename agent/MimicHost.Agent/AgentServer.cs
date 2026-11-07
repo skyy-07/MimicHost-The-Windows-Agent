@@ -1,0 +1,342 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.Json;
+using MimicHost.Agent.Input;
+using MimicHost.Agent.Protocol;
+using MimicHost.Agent.Win;
+
+namespace MimicHost.Agent;
+
+/// <summary>
+/// Loopback TCP server implementing the JSON-lines protocol.
+///
+/// One client at a time: a simulation host drives one desktop.  If a second
+/// client connects, the previous one is dropped rather than interleaving two
+/// agents' inputs on the same machine.
+/// </summary>
+public sealed class AgentServer : IDisposable
+{
+    private const int SmXVirtualScreen = 76;
+    private const int SmYVirtualScreen = 77;
+    private const int SmCxVirtualScreen = 78;
+    private const int SmCyVirtualScreen = 79;
+
+    private readonly TcpListener _listener;
+    private readonly AgentPolicy _policy;
+    private readonly IInputBackend _input;
+    private readonly Version _version;
+    private readonly DateTime _started = DateTime.UtcNow;
+    private volatile bool _abort;
+
+    public AgentServer(string bind, int port, AgentPolicy policy, IInputBackend input, Version version)
+    {
+        var address = IPAddress.Parse(bind);
+        _listener = new TcpListener(address, port);
+        _policy = policy;
+        _input = input;
+        _version = version;
+    }
+
+    public void Run(CancellationToken cancellation)
+    {
+        _listener.Start();
+        Log($"listening on {_listener.LocalEndpoint} backend={_input.Name}");
+
+        cancellation.Register(() =>
+        {
+            _abort = true;
+            try { _listener.Stop(); } catch (SocketException) { }
+        });
+
+        while (!cancellation.IsCancellationRequested && !_abort)
+        {
+            TcpClient client;
+            try
+            {
+                client = _listener.AcceptTcpClient();
+            }
+            catch (SocketException) when (_abort || cancellation.IsCancellationRequested)
+            {
+                break;
+            }
+            catch (ObjectDisposedException)
+            {
+                break;
+            }
+
+            using (client)
+            {
+                client.NoDelay = true;
+                HandleClient(client);
+            }
+        }
+
+        Log("stopped");
+    }
+
+    private void HandleClient(TcpClient client)
+    {
+        Log($"client connected from {client.Client.RemoteEndPoint}");
+        using var stream = client.GetStream();
+        using var reader = new StreamReader(stream, new UTF8Encoding(false));
+        using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+        bool authenticated = string.IsNullOrEmpty(_policy.Token);
+
+        while (!_abort)
+        {
+            string? line = reader.ReadLine();
+            if (line is null) break;
+            if (line.Length == 0) continue;
+
+            AgentRequest? request;
+            try
+            {
+                request = Json.Deserialize<AgentRequest>(line);
+            }
+            catch (JsonException ex)
+            {
+                writer.WriteLine(Json.Serialize(AgentReply.Failure(0, $"malformed json: {ex.Message}")));
+                continue;
+            }
+
+            if (request is null)
+            {
+                writer.WriteLine(Json.Serialize(AgentReply.Failure(0, "empty request")));
+                continue;
+            }
+
+            AgentReply reply;
+            try
+            {
+                if (request.Op == "hello")
+                {
+                    string? tokenError = _policy.ValidateToken(ArgString(request, "token"));
+                    if (tokenError is not null)
+                    {
+                        reply = AgentReply.Failure(request.Id, tokenError);
+                    }
+                    else
+                    {
+                        authenticated = true;
+                        reply = AgentReply.Success(request.Id, Info());
+                    }
+                }
+                else if (!authenticated)
+                {
+                    reply = AgentReply.Failure(request.Id, "handshake required");
+                }
+                else
+                {
+                    reply = Dispatch(request);
+                }
+            }
+            catch (Exception ex)
+            {
+                Log($"error on '{request.Op}': {ex.Message}");
+                reply = AgentReply.Failure(request.Id, ex.Message);
+            }
+
+            writer.WriteLine(Json.Serialize(reply));
+
+            if (!reply.Ok && (reply.Error?.Contains("stopping") ?? false))
+            {
+                break;
+            }
+        }
+
+        Log("client disconnected");
+    }
+
+    private AgentReply Dispatch(AgentRequest request)
+    {
+        if (DateTime.UtcNow - _started > _policy.MaxSession)
+        {
+            _abort = true;
+            return AgentReply.Failure(request.Id, "session limit reached; stopping");
+        }
+
+        var args = request.Args;
+        switch (request.Op)
+        {
+            case "ping":
+                return AgentReply.Success(request.Id, new() { ["pong"] = DateTime.UtcNow.ToString("O") });
+
+            case "capabilities":
+                return AgentReply.Success(request.Id, Info());
+
+            case "move":
+            {
+                var (x, y) = NormalisedPoint(args);
+                _input.Move(x, y);
+                return AgentReply.Success(request.Id);
+            }
+
+            case "button":
+            {
+                string button = ArgString(request, "button") ?? "left";
+                bool down = ArgBool(request, "down");
+                if (args.ContainsKey("x") && args.ContainsKey("y"))
+                {
+                    var (x, y) = NormalisedPoint(args);
+                    _input.Move(x, y);
+                }
+                _input.Button(button, down);
+                return AgentReply.Success(request.Id);
+            }
+
+            case "wheel":
+                _input.Wheel(ArgInt(request, "delta"));
+                return AgentReply.Success(request.Id);
+
+            case "key":
+            {
+                string key = ArgString(request, "key") ?? throw new ArgumentException("key is required");
+                _input.Key(key, ArgBool(request, "down"));
+                return AgentReply.Success(request.Id);
+            }
+
+            case "text":
+                _input.Text(ArgString(request, "text") ?? "");
+                return AgentReply.Success(request.Id);
+
+            case "launch":
+                return Launch(request);
+
+            case "focus":
+            {
+                string match = ArgString(request, "match") ?? "";
+                bool ok = WindowManager.Focus(match);
+                return ok
+                    ? AgentReply.Success(request.Id, new() { ["focused"] = match })
+                    : AgentReply.Failure(request.Id, $"no visible window matching '{match}'");
+            }
+
+            case "sleep":
+            {
+                int ms = Math.Clamp(ArgInt(request, "ms"), 0, 60_000);
+                Thread.Sleep(ms);
+                return AgentReply.Success(request.Id);
+            }
+
+            case "abort":
+                _abort = true;
+                return AgentReply.Success(request.Id, new() { ["stopping"] = true });
+
+            default:
+                return AgentReply.Failure(request.Id, $"unknown op '{request.Op}'");
+        }
+    }
+
+    private AgentReply Launch(AgentRequest request)
+    {
+        string executable = ArgString(request, "executable")
+            ?? throw new ArgumentException("executable is required");
+        string arguments = ArgString(request, "arguments") ?? "";
+
+        string? policyError = _policy.ValidateLaunch(executable);
+        if (policyError is not null)
+        {
+            return AgentReply.Failure(request.Id, policyError);
+        }
+
+        int? pid = null;
+        if (_policy.SpoofParent)
+        {
+            int? explorer = WindowManager.FindExplorerProcessId();
+            if (explorer is int parent)
+            {
+                pid = ProcessLauncher.LaunchWithParent(executable, arguments, parent);
+            }
+        }
+
+        if (pid is null && ShellLauncher.Launch(executable, arguments))
+        {
+            return AgentReply.Success(request.Id, new() { ["method"] = "shell" });
+        }
+
+        if (pid is null)
+        {
+            var info = new ProcessStartInfo
+            {
+                FileName = executable,
+                Arguments = arguments,
+                UseShellExecute = true,
+            };
+            using var process = Process.Start(info);
+            if (process is null)
+            {
+                return AgentReply.Failure(request.Id, "launch failed");
+            }
+            pid = process.Id;
+        }
+
+        return AgentReply.Success(request.Id, new() { ["pid"] = pid, ["method"] = "createprocess" });
+    }
+
+    private Dictionary<string, object?> Info() => new()
+    {
+        ["agent"] = "MimicHost.Agent",
+        ["version"] = _version.ToString(),
+        ["protocol"] = 1,
+        ["backend"] = _input.Name,
+        ["hardware_level"] = _input.SupportsHardwareLevel,
+        ["host"] = Environment.MachineName,
+        ["os"] = Environment.OSVersion.VersionString,
+        ["screen"] = new Dictionary<string, int>
+        {
+            ["left"] = GetSystemMetrics(SmXVirtualScreen),
+            ["top"] = GetSystemMetrics(SmYVirtualScreen),
+            ["width"] = GetSystemMetrics(SmCxVirtualScreen),
+            ["height"] = GetSystemMetrics(SmCyVirtualScreen),
+        },
+        ["capabilities"] = new[]
+        {
+            "move", "button", "wheel", "key", "text", "launch", "focus", "sleep", "abort",
+        },
+        ["launch_enabled"] = _policy.AllowLaunch,
+        ["uptime_s"] = (DateTime.UtcNow - _started).TotalSeconds,
+    };
+
+    private static (int X, int Y) NormalisedPoint(Dictionary<string, JsonElement> args)
+    {
+        double nx = args.TryGetValue("x", out var xv) ? xv.GetDouble() : 0.5;
+        double ny = args.TryGetValue("y", out var yv) ? yv.GetDouble() : 0.5;
+        nx = Math.Clamp(nx, 0.0, 1.0);
+        ny = Math.Clamp(ny, 0.0, 1.0);
+
+        int left = GetSystemMetrics(SmXVirtualScreen);
+        int top = GetSystemMetrics(SmYVirtualScreen);
+        int width = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
+        int height = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
+        return (left + (int)(nx * (width - 1)), top + (int)(ny * (height - 1)));
+    }
+
+    private static string? ArgString(AgentRequest request, string name) =>
+        request.Args.TryGetValue(name, out var value) && value.ValueKind == JsonValueKind.String
+            ? value.GetString()
+            : null;
+
+    private static bool ArgBool(AgentRequest request, string name) =>
+        request.Args.TryGetValue(name, out var value) &&
+        (value.ValueKind == JsonValueKind.True ||
+         (value.ValueKind == JsonValueKind.String && bool.TryParse(value.GetString(), out bool b) && b));
+
+    private static int ArgInt(AgentRequest request, string name) =>
+        request.Args.TryGetValue(name, out var value) && value.TryGetInt32(out int i) ? i : 0;
+
+    private static void Log(string message) =>
+        Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] {message}");
+
+    public void Dispose()
+    {
+        _abort = true;
+        try { _listener.Stop(); } catch (SocketException) { }
+        _input.Dispose();
+    }
+
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
+}

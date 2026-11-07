@@ -1,0 +1,112 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>MimicHost — Telemetry Simulation Console</title>
+<link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <span class="glyph" aria-hidden="true">
+      <svg viewBox="0 0 24 24" width="22" height="22"><path d="M3 12h4l2-7 4 14 2-7h6" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    </span>
+    <div>
+      <h1>MimicHost</h1>
+      <p>Neuromorphic telemetry &amp; persona simulation</p>
+    </div>
+  </div>
+  <div class="topbar-right">
+    <span id="status" class="pill pill-idle">idle</span>
+    <span class="pill pill-lab">authorised lab use only</span>
+  </div>
+</header>
+
+<main>
+  <section class="panel controls">
+    <h2>Session</h2>
+    <label class="field">
+      <span>Persona</span>
+      <select id="persona-select"></select>
+    </label>
+    <label class="field">
+      <span>Duration <b id="hours-label">2 h</b></span>
+      <input id="hours" type="range" min="0.25" max="8" step="0.25" value="2" />
+    </label>
+    <label class="field">
+      <span>Seed</span>
+      <input id="seed" type="number" value="20260101" min="1" step="1" />
+    </label>
+    <label class="check">
+      <input id="distractions" type="checkbox" checked />
+      <span>Include micro-distractions</span>
+    </label>
+    <button id="run" class="primary">Simulate session</button>
+    <p class="hint">Simulation is deterministic: the same persona and seed reproduce the same timeline.</p>
+  </section>
+
+  <section class="panel persona-panel">
+    <h2>Persona</h2>
+    <div id="persona-card" class="persona-card">
+      <div class="avatar" id="avatar">—</div>
+      <div>
+        <div class="persona-name" id="persona-name">No persona loaded</div>
+        <div class="persona-meta" id="persona-meta">Run a simulation to populate</div>
+      </div>
+    </div>
+    <dl class="stats" id="persona-stats"></dl>
+  </section>
+
+  <section class="panel chart-panel">
+    <div class="panel-head">
+      <h2>Activity profile</h2>
+      <span class="muted" id="chart-caption">inputs per minute</span>
+    </div>
+    <canvas id="activity" height="220"></canvas>
+    <div class="legend">
+      <span><i class="swatch swatch-bar"></i>input events / min</span>
+      <span><i class="swatch swatch-mark"></i>task boundary</span>
+      <span><i class="swatch swatch-distract"></i>distraction</span>
+    </div>
+  </section>
+
+  <section class="panel score-panel">
+    <div class="panel-head">
+      <h2>Turing score</h2>
+      <span class="muted" id="score-source">awaiting run</span>
+    </div>
+    <div class="score-body">
+      <canvas id="gauge" width="200" height="120"></canvas>
+      <div class="score-text">
+        <div class="score-value" id="score-value">–</div>
+        <div class="score-verdict" id="score-verdict">no data</div>
+      </div>
+    </div>
+    <table class="features" id="feature-table">
+      <thead><tr><th>feature</th><th>KS</th><th>p</th><th>W / IQR</th><th>Δ median</th></tr></thead>
+      <tbody></tbody>
+    </table>
+  </section>
+
+  <section class="panel run-panel">
+    <h2>Run summary</h2>
+    <dl class="stats" id="run-stats"></dl>
+    <h3>Workflow mix</h3>
+    <div id="workflow-mix" class="mix"></div>
+  </section>
+
+  <section class="panel timeline-panel">
+    <h2>Timeline</h2>
+    <ol id="timeline" class="timeline"></ol>
+  </section>
+</main>
+
+<footer>
+  <span>MimicHost <span id="version">0.1.0</span></span>
+  <span>Synthetic output only — never deploy against systems you do not own.</span>
+</footer>
+
+<script src="/static/app.js"></script>
+</body>
+</html>

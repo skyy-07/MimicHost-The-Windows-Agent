@@ -1,0 +1,130 @@
+# Responsible use
+
+MimicHost is a **cyber-range and research tool**. It simulates the input
+behaviour of a human knowledge worker so that defenders can generate realistic
+telemetry, tune detections, and measure how easily synthetic activity is
+separated from real activity.
+
+It is not a general-purpose automation or evasion product. The project is
+published under Apache-2.0, but the licence does not grant permission to use it
+unlawfully.
+
+## Authorised use
+
+Use MimicHost only when **all** of the following are true:
+
+1. You own the target host, or you have written authorisation from the owner.
+2. The activity is inside a declared scope: a cyber range, a lab, a test
+   virtual machine, or a red-team engagement with rules of engagement.
+3. You have told the people operating the environment that synthetic input will
+   be generated, and you have an agreed stop condition.
+4. You comply with applicable law, including computer-misuse, privacy,
+   employment, and data-protection law in your jurisdiction.
+
+Typical legitimate uses:
+
+* generating background activity for a detection-engineering range;
+* building a labelled corpus of synthetic vs. real user behaviour;
+* testing whether a UEBA or EDR product over- or under-triggers on normal work;
+* teaching human-factors or telemetry-analysis courses;
+* research on behavioural biometrics and anti-detection.
+
+## Prohibited use
+
+Do not use MimicHost to:
+
+* access a system you do not own or are not authorised to test;
+* impersonate a real named person without their consent;
+* defeat a security control on a production system you do not own;
+* manufacture evidence, falsify an audit trail, or mislead an investigation;
+* automate account creation, credential stuffing, spam, or fraud;
+* run on a host where the operator cannot see or stop the agent.
+
+The engine deliberately does **not** implement and must not be extended to
+implement:
+
+* process injection, DLL hollowing, or reflective loading;
+* credential theft, token theft, or LSASS access;
+* disabling, uninstalling, or tampering with security products;
+* log deletion, event-log clearing, or timestomping;
+* network exploitation, lateral movement, or command-and-control;
+* ransomware, persistence, or any destructive payload.
+
+## Safety mechanisms in the code
+
+MimicHost defaults to doing nothing:
+
+| Control | Default | Effect |
+| --- | --- | --- |
+| Live replay | off | `--live` requires `--arm`; without it the CLI exits with code 2. |
+| Process launch (Python) | denied | `SafetyPolicy.allow_launch` is `False`; only named allow-list entries pass. |
+| Process launch (agent) | denied | The agent requires `--allow <exe>` or an explicit `--allow-launch`. |
+| Bind address | loopback | The agent refuses a non-loopback bind without `--allow-remote`. |
+| Agent handshake | optional token | `--token` makes every connection prove possession before any input. |
+| Session length | bounded | Plans over `max_duration_s` are rejected; the agent has `--max-hours`. |
+| Event count | bounded | Plans over `max_events` are rejected. |
+| Kill switch | available | Set `SafetyPolicy.kill_switch` to a file path; replay aborts while it exists. |
+| Recording | on for armed replay | `RecordingBackend` writes a JSONL command trace next to the plan. |
+
+The agent requires a token whenever it is not isolated to a single-user lab VM;
+pass the same value with `--token` on the `simulate` command:
+
+```powershell
+MimicHost.Agent.exe --allow chrome.exe --token "long-random-secret"
+```
+
+```bash
+mimichost simulate --live --arm --allow chrome.exe --token "long-random-secret"
+```
+
+## Parent-process spoofing
+
+The agent has an opt-in `--spoof-parent` mode that creates a process with
+`explorer.exe` as its parent using `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`. This
+is a documented Windows process-creation facility, not an exploit. It exists
+because process lineage is a legitimate feature for defenders to test, and
+because launching an application from the shell context is what a real desk
+worker does.
+
+This mode is:
+
+* off by default;
+* logged by the agent;
+* still subject to the executable allow-list;
+* still blocked unless process launching is explicitly enabled.
+
+Do not use it to misattribute activity to a real user or to conceal activity
+from an investigation. If your rules of engagement forbid parent spoofing, leave
+it off; the rest of the engine works without it.
+
+## Data handling
+
+Simulation artefacts (`runs/*.json`, traces, DuckDB files) can contain
+persona names, email-like strings, and document content. The generator uses
+fictional names and example.com addresses, but treat generated artefacts as
+**potentially sensitive**:
+
+* keep them inside the range boundary;
+* do not commit them to public repositories (the supplied `.gitignore` excludes
+  `runs/` and local databases);
+* delete them according to your engagement's retention policy;
+* do not mix them with real user telemetry without a documented label.
+
+## Detection and disclosure
+
+If you are evaluating a defence product, tell the vendor or the defending team
+that you are using synthetic input. A detection that only works because it has
+seen MimicHost's exact RNG is not a useful detection. The scoring code is
+explicit about this: it reports the worst features rather than hiding them
+behind a single composite number.
+
+If you find a way to make MimicHost evade a specific production control in a way
+that is not covered by an authorised engagement, report it to the maintainers
+rather than publishing it.
+
+## Reporting misuse
+
+If you believe this project is being used against a system without
+authorisation, contact the maintainers and the relevant system owner. The
+maintainers cannot investigate third-party hosts, but they can document the
+issue and, where appropriate, restrict distribution.

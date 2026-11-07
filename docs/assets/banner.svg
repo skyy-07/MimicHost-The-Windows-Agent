@@ -1,0 +1,67 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-label="MimicHost — neuromorphic Windows telemetry and persona simulation">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#07111f"/>
+      <stop offset="0.55" stop-color="#0b1a2e"/>
+      <stop offset="1" stop-color="#071019"/>
+    </linearGradient>
+    <linearGradient id="wave" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#2dd4bf"/>
+      <stop offset="0.5" stop-color="#38bdf8"/>
+      <stop offset="1" stop-color="#a78bfa"/>
+    </linearGradient>
+    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#f8fafc"/>
+      <stop offset="1" stop-color="#bae6fd"/>
+    </linearGradient>
+    <pattern id="grid" width="40" height="40" patternUnits="userSpaceOnUse">
+      <path d="M 40 0 L 0 0 0 40" fill="none" stroke="#1e3a5f" stroke-width="0.6" opacity="0.45"/>
+    </pattern>
+    <filter id="glow" x="-20%" y="-40%" width="140%" height="180%">
+      <feGaussianBlur stdDeviation="6" result="blur"/>
+      <feMerge>
+        <feMergeNode in="blur"/>
+        <feMergeNode in="SourceGraphic"/>
+      </feMerge>
+    </filter>
+  </defs>
+
+  <rect width="1280" height="320" fill="url(#bg)"/>
+  <rect width="1280" height="320" fill="url(#grid)"/>
+
+  <!-- ambient glows -->
+  <circle cx="1080" cy="70" r="180" fill="#0ea5e9" opacity="0.10"/>
+  <circle cx="210" cy="270" r="190" fill="#8b5cf6" opacity="0.10"/>
+
+  <!-- neural trace -->
+  <path d="M0 214 C 80 214, 90 186, 150 186 S 220 238, 280 238 S 350 150, 420 150 S 490 210, 560 210 S 630 120, 700 120 S 770 196, 840 196 S 910 160, 980 160 S 1050 226, 1120 226 S 1190 176, 1280 176"
+        fill="none" stroke="url(#wave)" stroke-width="3" stroke-linecap="round" filter="url(#glow)" opacity="0.9"/>
+  <path d="M0 214 C 80 214, 90 186, 150 186 S 220 238, 280 238 S 350 150, 420 150 S 490 210, 560 210 S 630 120, 700 120 S 770 196, 840 196 S 910 160, 980 160 S 1050 226, 1120 226 S 1190 176, 1280 176"
+        fill="none" stroke="#e0f2fe" stroke-width="0.9" stroke-linecap="round" opacity="0.65"/>
+
+  <!-- nodes on the trace -->
+  <g fill="#67e8f9">
+    <circle cx="150" cy="186" r="4"/>
+    <circle cx="420" cy="150" r="4"/>
+    <circle cx="700" cy="120" r="5" fill="#c4b5fd"/>
+    <circle cx="980" cy="160" r="4"/>
+    <circle cx="1120" cy="226" r="4"/>
+  </g>
+
+  <!-- wordmark -->
+  <text x="76" y="118" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="64" font-weight="700" letter-spacing="-1.5" fill="url(#title)">MimicHost</text>
+  <text x="80" y="152" font-family="Segoe UI, Inter, system-ui, -apple-system, sans-serif" font-size="20" font-weight="400" fill="#94a3b8" letter-spacing="0.4">Neuromorphic Windows telemetry &amp; persona simulation</text>
+
+  <!-- tags -->
+  <g font-family="JetBrains Mono, ui-monospace, SFMono-Regular, Menlo, monospace" font-size="13" fill="#7dd3fc">
+    <rect x="80" y="178" width="150" height="30" rx="15" fill="#0ea5e9" opacity="0.10" stroke="#0ea5e9" stroke-opacity="0.35"/>
+    <text x="155" y="198" text-anchor="middle">cyber-range</text>
+    <rect x="242" y="178" width="130" height="30" rx="15" fill="#8b5cf6" opacity="0.10" stroke="#8b5cf6" stroke-opacity="0.35"/>
+    <text x="307" y="198" text-anchor="middle" fill="#c4b5fd">telemetry</text>
+    <rect x="384" y="178" width="178" height="30" rx="15" fill="#14b8a6" opacity="0.10" stroke="#14b8a6" stroke-opacity="0.35"/>
+    <text x="473" y="198" text-anchor="middle" fill="#5eead4">human factors</text>
+  </g>
+
+  <!-- subtle corner label -->
+  <text x="1200" y="292" text-anchor="end" font-family="JetBrains Mono, ui-monospace, Menlo, monospace" font-size="12" fill="#475569">authorised lab use only</text>
+</svg>
