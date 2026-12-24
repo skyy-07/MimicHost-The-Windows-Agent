@@ -62,6 +62,7 @@ class TestApi:
         assert sim.status_code == 200
         run_id = sim.json()["run"]["run_id"]
 
+        # Simulate _PERSONAS eviction while the run remains cached.
         with server_app._STATE_LOCK:
             server_app._PERSONAS.clear()
 

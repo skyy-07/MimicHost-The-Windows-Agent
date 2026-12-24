@@ -128,6 +128,7 @@ class TestConfiguration:
             ),
         )
 
+        # App switching occurs when node.app differs from _current_app.
         runner = SimulationRunner(persona, seed=7)
         runner._current_app = AppKind.BROWSER
         runner.scheduler.distraction_template = lambda: template  # type: ignore[method-assign]
@@ -135,12 +136,14 @@ class TestConfiguration:
         assert runner._current_app is AppKind.CHAT
         assert any(e.kind in ("app_launch", "app_focus") for e in runner._events)
 
+        # Session deadline stops remaining distraction actions.
         runner2 = SimulationRunner(persona, seed=7)
         runner2.scheduler.distraction_template = lambda: template  # type: ignore[method-assign]
         limit = runner2.now + timedelta(seconds=4)
         runner2._run_distraction(limit)
         assert runner2.now <= limit + timedelta(seconds=2)
 
+        # Event cap stops distraction execution immediately.
         cfg = SimulationConfig(max_events=0)
         runner3 = SimulationRunner(persona, seed=7, config=cfg)
         runner3.scheduler.distraction_template = lambda: template  # type: ignore[method-assign]
