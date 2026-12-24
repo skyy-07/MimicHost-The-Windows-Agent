@@ -65,7 +65,10 @@ def _load_persona(persona_id: str | None, seed: int) -> Persona:
     for p in people:
         if p.persona_id == persona_id:
             return p
-    return people[0]
+    known = ", ".join(p.persona_id for p in people)
+    raise typer.BadParameter(
+        f"unknown persona {persona_id!r} for seed {seed} (available: {known})"
+    )
 
 
 def _persona_table(people: list[Persona]) -> Table:

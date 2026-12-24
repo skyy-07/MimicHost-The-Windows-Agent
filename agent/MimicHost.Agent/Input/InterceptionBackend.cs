@@ -41,6 +41,11 @@ public sealed class InterceptionBackend : IInputBackend
     private const ushort MouseMoveRelative = 0x000;
     private const ushort MouseMoveAbsolute = 0x001;
 
+    private const int SmXVirtualScreen = 76;
+    private const int SmYVirtualScreen = 77;
+    private const int SmCxVirtualScreen = 78;
+    private const int SmCyVirtualScreen = 79;
+
     private IntPtr _context;
     private int _lastX;
     private int _lastY;
@@ -64,9 +69,13 @@ public sealed class InterceptionBackend : IInputBackend
 
     public void Move(int x, int y)
     {
-        // Interception absolute coordinates span the primary screen 0..65535.
-        int nx = (int)Math.Clamp(x * 65535L / Math.Max(1, GetSystemMetrics(0) - 1), 0, 65535);
-        int ny = (int)Math.Clamp(y * 65535L / Math.Max(1, GetSystemMetrics(1) - 1), 0, 65535);
+        // Map virtual desktop coordinates into 0..65535 to match AgentServer.NormalisedPoint.
+        int left = GetSystemMetrics(SmXVirtualScreen);
+        int top = GetSystemMetrics(SmYVirtualScreen);
+        int width = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
+        int height = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
+        int nx = (int)Math.Clamp(((long)x - left) * 65535L / Math.Max(1, width - 1), 0, 65535);
+        int ny = (int)Math.Clamp(((long)y - top) * 65535L / Math.Max(1, height - 1), 0, 65535);
 
         var stroke = new InterceptionStroke
         {
@@ -100,12 +109,17 @@ public sealed class InterceptionBackend : IInputBackend
 
     public void Wheel(int delta)
     {
+        int notches = delta / 120;
+        if (notches == 0 && delta != 0)
+        {
+            notches = Math.Sign(delta);
+        }
         var stroke = new InterceptionStroke
         {
             type = InterceptionMouse,
             code = MouseWheelFlag,
             state = 0,
-            rolling = (short)(delta / 120),
+            rolling = (short)Math.Clamp(notches, short.MinValue, short.MaxValue),
         };
         Send(ref stroke);
     }

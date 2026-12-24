@@ -175,7 +175,13 @@ class RecordingBackend(ActuationBackend):
     def execute(self, op: str, **args: Any) -> dict[str, Any]:
         self._fh.write(json.dumps({"op": op, **args}, default=str) + "\n")
         self._fh.flush()
-        return self.inner.execute(op, **args)
+        self.stats.commands += 1
+        before_errors = len(self.inner.stats.errors)
+        try:
+            return self.inner.execute(op, **args)
+        finally:
+            if len(self.inner.stats.errors) > before_errors:
+                self.stats.errors.extend(self.inner.stats.errors[before_errors:])
 
     def close(self) -> None:
         self._fh.close()
@@ -253,6 +259,9 @@ _KEY_ALIASES: dict[str, str] = {
 }
 
 
+_MAX_SLEEP_CHUNK_S = 0.5
+
+
 def _normalise_key(name: str) -> str:
     return _KEY_ALIASES.get(name, name)
 
@@ -284,9 +293,14 @@ def replay_plan(
             policy.check_aborted()
         if speed > 0:
             target = started + (ev.t_ms / 1000.0) / speed
-            delay = target - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
+            remaining = target - time.monotonic()
+            while remaining > 0:
+                if policy is not None and policy.kill_switch is not None:
+                    time.sleep(min(remaining, _MAX_SLEEP_CHUNK_S))
+                    policy.check_aborted()
+                else:
+                    time.sleep(remaining)
+                remaining = target - time.monotonic()
         try:
             _dispatch(backend, ev, app_execs, policy)
         except PermissionError as exc:
@@ -329,12 +343,22 @@ def _dispatch(
     elif ev.kind in (InputKind.KEY_DOWN, InputKind.KEY_UP):
         backend.key(_normalise_key(ev.key or ""), ev.kind is InputKind.KEY_DOWN)
     elif ev.kind is InputKind.APP_LAUNCH:
-        exe = app_execs.get(ev.app or "")
-        if exe and policy is not None:
+        app_name = ev.app or ""
+        exe = app_execs.get(app_name)
+        if not exe:
+            backend.stats.errors.append(
+                f"app_launch skipped: no executable mapped for app {app_name!r}"
+            )
+            return
+        if policy is not None:
             policy.check_launch(exe)
-        if exe:
-            backend.launch(exe)
+        backend.launch(exe)
     elif ev.kind is InputKind.APP_SWITCH:
-        exe = app_execs.get(ev.app or "")
-        if exe:
-            backend.focus(exe.replace("/", "\\").rsplit("\\", 1)[-1])
+        app_name = ev.app or ""
+        exe = app_execs.get(app_name)
+        if not exe:
+            backend.stats.errors.append(
+                f"app_switch skipped: no executable mapped for app {app_name!r}"
+            )
+            return
+        backend.focus(exe.replace("/", "\\").rsplit("\\", 1)[-1])

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import math
+import threading
+from collections import OrderedDict
 from datetime import date
 from pathlib import Path
 from typing import Any
@@ -27,10 +29,35 @@ app = FastAPI(
 )
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
 
-#: In-process registry.  Deliberately simple: this is a lab tool, and a run
-#: is cheap to regenerate from its seed.
-_RUNS: dict[str, RunPlan] = {}
-_PERSONAS: dict[str, Persona] = {}
+#: In-process registry with LRU bounds and thread safety.
+MAX_RUNS_IN_MEMORY = 64
+MAX_PERSONAS_IN_MEMORY = 256
+
+_STATE_LOCK = threading.RLock()
+_RUNS: OrderedDict[str, RunPlan] = OrderedDict()
+_RUN_PERSONAS: OrderedDict[str, Persona] = OrderedDict()
+_PERSONAS: OrderedDict[str, Persona] = OrderedDict()
+
+
+def _store_persona(persona: Persona) -> None:
+    with _STATE_LOCK:
+        _PERSONAS[persona.persona_id] = persona
+        _PERSONAS.move_to_end(persona.persona_id)
+        while len(_PERSONAS) > MAX_PERSONAS_IN_MEMORY:
+            _PERSONAS.popitem(last=False)
+
+
+def _store_run(plan: RunPlan, persona: Persona) -> None:
+    with _STATE_LOCK:
+        _RUNS[plan.run_id] = plan
+        _RUNS.move_to_end(plan.run_id)
+        _RUN_PERSONAS[plan.run_id] = persona
+        _RUN_PERSONAS.move_to_end(plan.run_id)
+        while len(_RUNS) > MAX_RUNS_IN_MEMORY:
+            evicted_id, _ = _RUNS.popitem(last=False)
+            _RUN_PERSONAS.pop(evicted_id, None)
+        while len(_RUN_PERSONAS) > MAX_RUNS_IN_MEMORY:
+            _RUN_PERSONAS.popitem(last=False)
 
 
 # --------------------------------------------------------------------------- #
@@ -70,17 +97,20 @@ def _next_workday(p: Persona) -> date:
 
 def _get_persona(persona_id: str | None, seed: int) -> Persona:
     if persona_id:
-        if persona_id in _PERSONAS:
-            return _PERSONAS[persona_id]
+        with _STATE_LOCK:
+            cached = _PERSONAS.get(persona_id)
+            if cached is not None:
+                _PERSONAS.move_to_end(persona_id)
+                return cached
         cohort = PersonaFactory(seed=seed).cohort(6)
         for p in cohort:
             if p.persona_id == persona_id:
-                _PERSONAS[p.persona_id] = p
+                _store_persona(p)
                 return p
         raise HTTPException(404, f"unknown persona {persona_id}")
     cohort = PersonaFactory(seed=seed).cohort(6)
     for p in cohort:
-        _PERSONAS[p.persona_id] = p
+        _store_persona(p)
     return cohort[0]
 
 
@@ -170,14 +200,16 @@ def index() -> FileResponse:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"ok": True, "version": __version__, "runs_in_memory": len(_RUNS)}
+    with _STATE_LOCK:
+        count = len(_RUNS)
+    return {"ok": True, "version": __version__, "runs_in_memory": count}
 
 
 @app.get("/api/personas")
 def personas(seed: int = 20260101, count: int = 6) -> dict[str, Any]:
     cohort = PersonaFactory(seed=seed).cohort(max(2, min(12, count)))
     for p in cohort:
-        _PERSONAS[p.persona_id] = p
+        _store_persona(p)
     return {"personas": [_persona_public(p) for p in cohort]}
 
 
@@ -189,24 +221,32 @@ def simulate(req: SimulateRequest) -> dict[str, Any]:
     plan = SimulationRunner(p, seed=req.run_seed, config=cfg).run(
         day=day, duration_s=req.hours * 3600.0
     )
-    _RUNS[plan.run_id] = plan
+    _store_run(plan, p)
     return {"persona": _persona_public(p), "run": _summary(plan)}
 
 
 @app.post("/api/score")
 def score(req: ScoreRequest) -> dict[str, Any]:
-    cand = _RUNS.get(req.run_id)
+    with _STATE_LOCK:
+        cand = _RUNS.get(req.run_id)
+        if cand is not None:
+            _RUNS.move_to_end(req.run_id)
+        cand_persona = _RUN_PERSONAS.get(req.run_id)
+        if cand_persona is not None:
+            _RUN_PERSONAS.move_to_end(req.run_id)
+        ref = _RUNS.get(req.baseline_run_id) if req.baseline_run_id else None
+        if ref is not None and req.baseline_run_id is not None:
+            _RUNS.move_to_end(req.baseline_run_id)
     if cand is None:
         raise HTTPException(404, "unknown run; simulate first")
-    if req.baseline_run_id and req.baseline_run_id in _RUNS:
-        ref = _RUNS[req.baseline_run_id]
+    if req.baseline_run_id and ref is not None:
         source = req.baseline_run_id
     else:
-        p = _get_persona(cand.persona_id, 20260101)
+        p = cand_persona if cand_persona is not None else _get_persona(cand.persona_id, 20260101)
         ref = SimulationRunner(p, seed=req.baseline_seed).run(
             day=cand.started_at.date(), duration_s=req.baseline_hours * 3600.0
         )
-        _RUNS[ref.run_id] = ref
+        _store_run(ref, p)
         source = f"synthetic-reference(seed={req.baseline_seed})"
     report = score_plans(cand, ref, baseline_source=source)
     return {
@@ -223,8 +263,8 @@ def demo(hours: float = 2.0, seed: int = 20260101) -> dict[str, Any]:
     day = _next_workday(p)
     cand = SimulationRunner(p, seed=seed + 11).run(day=day, duration_s=hours * 3600.0)
     ref = SimulationRunner(p, seed=seed + 97).run(day=day, duration_s=hours * 3600.0)
-    _RUNS[cand.run_id] = cand
-    _RUNS[ref.run_id] = ref
+    _store_run(cand, p)
+    _store_run(ref, p)
     report = score_plans(cand, ref, baseline_source=f"synthetic-reference(seed={seed + 97})")
     return {
         "persona": _persona_public(p),
@@ -237,10 +277,12 @@ def demo(hours: float = 2.0, seed: int = 20260101) -> dict[str, Any]:
 
 @app.get("/api/runs")
 def runs() -> dict[str, Any]:
+    with _STATE_LOCK:
+        items = list(_RUNS.items())
     return {
         "runs": [
             {"run_id": rid, "persona_id": r.persona_id, "duration_s": round(r.duration_s, 1)}
-            for rid, r in _RUNS.items()
+            for rid, r in items
         ]
     }
 

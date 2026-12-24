@@ -104,3 +104,49 @@ class TestConfiguration:
         start = datetime(2026, 3, 4, 14, 0)
         plan = SimulationRunner(persona, seed=5).run(day=WEDNESDAY, start=start, duration_s=600)
         assert plan.started_at >= start
+
+    def test_distraction_respects_limits_and_switches_app(self, persona) -> None:
+        from datetime import timedelta
+
+        from mimichost.models import ActionKind, ActionSpec, AppKind, TaskNode, WorkflowTemplate
+
+        template = WorkflowTemplate(
+            template_id="test_distraction",
+            name="Test distraction",
+            entry_nodes=("n1",),
+            nodes=(
+                TaskNode(
+                    node_id="n1",
+                    label="Wait step",
+                    actions=(
+                        ActionSpec(kind=ActionKind.WAIT, label="wait", params={"seconds": 5.0}),
+                        ActionSpec(kind=ActionKind.WAIT, label="wait2", params={"seconds": 5.0}),
+                    ),
+                    expected_seconds=10.0,
+                    app=AppKind.CHAT,
+                ),
+            ),
+        )
+
+        # App switching occurs when node.app differs from _current_app.
+        runner = SimulationRunner(persona, seed=7)
+        runner._current_app = AppKind.BROWSER
+        runner.scheduler.distraction_template = lambda: template  # type: ignore[method-assign]
+        runner._run_distraction(runner.now + timedelta(seconds=100))
+        assert runner._current_app is AppKind.CHAT
+        assert any(e.kind in ("app_launch", "app_focus") for e in runner._events)
+
+        # Session deadline stops remaining distraction actions.
+        runner2 = SimulationRunner(persona, seed=7)
+        runner2.scheduler.distraction_template = lambda: template  # type: ignore[method-assign]
+        limit = runner2.now + timedelta(seconds=4)
+        runner2._run_distraction(limit)
+        assert runner2.now <= limit + timedelta(seconds=2)
+
+        # Event cap stops distraction execution immediately.
+        cfg = SimulationConfig(max_events=0)
+        runner3 = SimulationRunner(persona, seed=7, config=cfg)
+        runner3.scheduler.distraction_template = lambda: template  # type: ignore[method-assign]
+        before_ms = runner3.t_ms
+        runner3._run_distraction(runner3.now + timedelta(seconds=100))
+        assert runner3.t_ms == before_ms

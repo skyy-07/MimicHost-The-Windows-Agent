@@ -29,6 +29,11 @@ public sealed class AgentServer : IDisposable
     private readonly IInputBackend _input;
     private readonly Version _version;
     private readonly DateTime _started = DateTime.UtcNow;
+    private readonly object _clientLock = new();
+    private readonly object _dispatchLock = new();
+    private TcpClient? _activeClient;
+    private Task? _activeTask;
+    private long _activeGeneration;
     private volatile bool _abort;
 
     public AgentServer(string bind, int port, AgentPolicy policy, IInputBackend input, Version version)
@@ -49,105 +54,191 @@ public sealed class AgentServer : IDisposable
         {
             _abort = true;
             try { _listener.Stop(); } catch (SocketException) { }
+            CloseActiveClient();
         });
 
-        while (!cancellation.IsCancellationRequested && !_abort)
+        try
         {
-            TcpClient client;
-            try
+            while (!cancellation.IsCancellationRequested && !_abort)
             {
-                client = _listener.AcceptTcpClient();
-            }
-            catch (SocketException) when (_abort || cancellation.IsCancellationRequested)
-            {
-                break;
-            }
-            catch (ObjectDisposedException)
-            {
-                break;
-            }
+                TcpClient client;
+                try
+                {
+                    client = _listener.AcceptTcpClient();
+                }
+                catch (SocketException) when (_abort || cancellation.IsCancellationRequested)
+                {
+                    break;
+                }
+                catch (ObjectDisposedException)
+                {
+                    break;
+                }
 
-            using (client)
-            {
                 client.NoDelay = true;
-                HandleClient(client);
+                long generation;
+                TcpClient? previous;
+                Task? currentTask;
+                lock (_clientLock)
+                {
+                    generation = ++_activeGeneration;
+                    previous = _activeClient;
+                    _activeClient = client;
+                    currentTask = Task.Run(() =>
+                    {
+                        using (client)
+                        {
+                            HandleClient(client, generation);
+                        }
+                    });
+                    _activeTask = currentTask;
+                }
+
+                if (previous is not null)
+                {
+                    Log("replacing active client with new connection");
+                    try { previous.Close(); } catch (SocketException) { } catch (ObjectDisposedException) { }
+                    previous.Dispose();
+                }
+            }
+        }
+        finally
+        {
+            Task? lastTask;
+            lock (_clientLock)
+            {
+                lastTask = _activeTask;
+            }
+            CloseActiveClient();
+            if (lastTask is not null)
+            {
+                try { lastTask.Wait(TimeSpan.FromSeconds(2)); } catch (AggregateException) { }
             }
         }
 
         Log("stopped");
     }
 
-    private void HandleClient(TcpClient client)
+    private bool IsCurrentClient(long generation)
     {
-        Log($"client connected from {client.Client.RemoteEndPoint}");
-        using var stream = client.GetStream();
-        using var reader = new StreamReader(stream, new UTF8Encoding(false));
-        using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
-        bool authenticated = string.IsNullOrEmpty(_policy.Token);
-
-        while (!_abort)
+        lock (_clientLock)
         {
-            string? line = reader.ReadLine();
-            if (line is null) break;
-            if (line.Length == 0) continue;
+            return _activeGeneration == generation;
+        }
+    }
 
-            AgentRequest? request;
-            try
-            {
-                request = Json.Deserialize<AgentRequest>(line);
-            }
-            catch (JsonException ex)
-            {
-                writer.WriteLine(Json.Serialize(AgentReply.Failure(0, $"malformed json: {ex.Message}")));
-                continue;
-            }
+    private void CloseActiveClient()
+    {
+        TcpClient? current;
+        lock (_clientLock)
+        {
+            current = _activeClient;
+            _activeClient = null;
+        }
+        if (current is not null)
+        {
+            try { current.Close(); } catch (SocketException) { } catch (ObjectDisposedException) { }
+            current.Dispose();
+        }
+    }
 
-            if (request is null)
-            {
-                writer.WriteLine(Json.Serialize(AgentReply.Failure(0, "empty request")));
-                continue;
-            }
+    private void HandleClient(TcpClient client, long generation)
+    {
+        try
+        {
+            Log($"client connected from {client.Client.RemoteEndPoint}");
+            using var stream = client.GetStream();
+            using var reader = new StreamReader(stream, new UTF8Encoding(false));
+            using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            bool authenticated = string.IsNullOrEmpty(_policy.Token);
 
-            AgentReply reply;
-            try
+            while (!_abort && IsCurrentClient(generation))
             {
-                if (request.Op == "hello")
+                string? line = reader.ReadLine();
+                if (line is null) break;
+                if (line.Length == 0) continue;
+
+                AgentRequest? request;
+                try
                 {
-                    string? tokenError = _policy.ValidateToken(ArgString(request, "token"));
-                    if (tokenError is not null)
+                    request = Json.Deserialize<AgentRequest>(line);
+                }
+                catch (JsonException ex)
+                {
+                    writer.WriteLine(Json.Serialize(AgentReply.Failure(0, $"malformed json: {ex.Message}")));
+                    continue;
+                }
+
+                if (request is null)
+                {
+                    writer.WriteLine(Json.Serialize(AgentReply.Failure(0, "empty request")));
+                    continue;
+                }
+
+                AgentReply? reply = null;
+                try
+                {
+                    if (request.Op == "hello")
                     {
-                        reply = AgentReply.Failure(request.Id, tokenError);
+                        string? tokenError = _policy.ValidateToken(ArgString(request, "token"));
+                        if (tokenError is not null)
+                        {
+                            reply = AgentReply.Failure(request.Id, tokenError);
+                        }
+                        else
+                        {
+                            authenticated = true;
+                            reply = AgentReply.Success(request.Id, Info());
+                        }
+                    }
+                    else if (!authenticated)
+                    {
+                        reply = AgentReply.Failure(request.Id, "handshake required");
                     }
                     else
                     {
-                        authenticated = true;
-                        reply = AgentReply.Success(request.Id, Info());
+                        lock (_dispatchLock)
+                        {
+                            if (!IsCurrentClient(generation) || _abort) break;
+                            reply = Dispatch(request);
+                        }
                     }
                 }
-                else if (!authenticated)
+                catch (Exception ex)
                 {
-                    reply = AgentReply.Failure(request.Id, "handshake required");
+                    Log($"error on '{request.Op}': {ex.Message}");
+                    reply = AgentReply.Failure(request.Id, ex.Message);
                 }
-                else
+
+                if (reply is null || !IsCurrentClient(generation)) break;
+                writer.WriteLine(Json.Serialize(reply));
+
+                if ((reply.Ok && request.Op == "abort") ||
+                    (!reply.Ok && (reply.Error?.Contains("stopping") ?? false)))
                 {
-                    reply = Dispatch(request);
+                    try { _listener.Stop(); } catch (SocketException) { }
+                    break;
                 }
-            }
-            catch (Exception ex)
-            {
-                Log($"error on '{request.Op}': {ex.Message}");
-                reply = AgentReply.Failure(request.Id, ex.Message);
-            }
-
-            writer.WriteLine(Json.Serialize(reply));
-
-            if (!reply.Ok && (reply.Error?.Contains("stopping") ?? false))
-            {
-                break;
             }
         }
-
-        Log("client disconnected");
+        catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
+        {
+            if (IsCurrentClient(generation) && !_abort)
+            {
+                Log($"client stream closed: {ex.Message}");
+            }
+        }
+        finally
+        {
+            lock (_clientLock)
+            {
+                if (_activeGeneration == generation)
+                {
+                    _activeClient = null;
+                }
+            }
+            Log("client disconnected");
+        }
     }
 
     private AgentReply Dispatch(AgentRequest request)
@@ -250,6 +341,10 @@ public sealed class AgentServer : IDisposable
             {
                 pid = ProcessLauncher.LaunchWithParent(executable, arguments, parent);
             }
+            if (pid is null)
+            {
+                Log($"parent-spoofed launch failed for '{executable}'; falling back to shell");
+            }
         }
 
         if (pid is null && ShellLauncher.Launch(executable, arguments))
@@ -334,6 +429,16 @@ public sealed class AgentServer : IDisposable
     {
         _abort = true;
         try { _listener.Stop(); } catch (SocketException) { }
+        CloseActiveClient();
+        Task? lastTask;
+        lock (_clientLock)
+        {
+            lastTask = _activeTask;
+        }
+        if (lastTask is not null)
+        {
+            try { lastTask.Wait(TimeSpan.FromSeconds(2)); } catch (AggregateException) { }
+        }
         _input.Dispose();
     }
 
