@@ -324,6 +324,70 @@ public sealed class AgentServer : IDisposable
                 });
             }
 
+            case "ui_tree":
+            {
+                long? hwnd = ArgNullableLong(request, "hwnd");
+                int maxDepth = ArgNullableInt(request, "max_depth") ?? 4;
+                int maxNodes = ArgNullableInt(request, "max_nodes") ?? 200;
+                return AgentReply.Success(request.Id, new()
+                {
+                    ["elements"] = UiAutomationManager.ListTree(hwnd, maxDepth, maxNodes),
+                });
+            }
+
+            case "ui_find":
+            {
+                var elements = UiAutomationManager.FindElements(
+                    name: ArgString(request, "name"),
+                    automationId: ArgString(request, "automation_id"),
+                    controlType: ArgString(request, "control_type"),
+                    hwnd: ArgNullableLong(request, "hwnd"),
+                    maxDepth: ArgNullableInt(request, "max_depth") ?? 6,
+                    maxResults: ArgNullableInt(request, "max_results") ?? 20);
+                return AgentReply.Success(request.Id, new() { ["elements"] = elements });
+            }
+
+            case "ui_invoke":
+            {
+                var result = UiAutomationManager.InvokeElement(
+                    name: ArgString(request, "name"),
+                    automationId: ArgString(request, "automation_id"),
+                    controlType: ArgString(request, "control_type"),
+                    hwnd: ArgNullableLong(request, "hwnd"));
+                if (result is null)
+                {
+                    return AgentReply.Failure(request.Id, "no matching enabled UI element found");
+                }
+                return AgentReply.Success(request.Id, new()
+                {
+                    ["invoked"] = result.Invoked,
+                    ["method"] = result.Method,
+                    ["element"] = result.Element,
+                });
+            }
+
+            case "ui_set_text":
+            {
+                string text = ArgString(request, "text")
+                    ?? ArgString(request, "value")
+                    ?? throw new ArgumentException("text is required");
+                var element = UiAutomationManager.SetElementText(
+                    value: text,
+                    name: ArgString(request, "name"),
+                    automationId: ArgString(request, "automation_id"),
+                    controlType: ArgString(request, "control_type"),
+                    hwnd: ArgNullableLong(request, "hwnd"));
+                if (element is null)
+                {
+                    return AgentReply.Failure(request.Id, "no matching enabled UI element found");
+                }
+                return AgentReply.Success(request.Id, new()
+                {
+                    ["set"] = true,
+                    ["element"] = element,
+                });
+            }
+
             case "sleep":
             {
                 int ms = Math.Clamp(ArgInt(request, "ms"), 0, 60_000);
@@ -409,7 +473,9 @@ public sealed class AgentServer : IDisposable
         ["capabilities"] = new[]
         {
             "move", "button", "wheel", "key", "text", "launch", "focus",
-            "windows", "active_window", "screenshot", "sleep", "abort",
+            "windows", "active_window", "screenshot",
+            "ui_tree", "ui_find", "ui_invoke", "ui_set_text",
+            "sleep", "abort",
         },
         ["launch_enabled"] = _policy.AllowLaunch,
         ["uptime_s"] = (DateTime.UtcNow - _started).TotalSeconds,
@@ -444,6 +510,9 @@ public sealed class AgentServer : IDisposable
 
     private static int? ArgNullableInt(AgentRequest request, string name) =>
         request.Args.TryGetValue(name, out var value) && value.TryGetInt32(out int i) ? i : null;
+
+    private static long? ArgNullableLong(AgentRequest request, string name) =>
+        request.Args.TryGetValue(name, out var value) && value.TryGetInt64(out long l) ? l : null;
 
     private static void Log(string message) =>
         Console.WriteLine($"[{DateTime.Now:HH:mm:ss.fff}] {message}");

@@ -196,6 +196,121 @@ class ActuationBackend(ABC):
                 time.sleep(max(0.01, delay_s))
         return False
 
+    def ui_tree(
+        self,
+        *,
+        hwnd: int | None = None,
+        max_depth: int = 4,
+        max_nodes: int = 200,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"max_depth": max_depth, "max_nodes": max_nodes}
+        if hwnd is not None:
+            args["hwnd"] = hwnd
+        return self.execute("ui_tree", **args)
+
+    def ui_find(
+        self,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        hwnd: int | None = None,
+        max_depth: int = 6,
+        max_results: int = 20,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"max_depth": max_depth, "max_results": max_results}
+        if name is not None:
+            args["name"] = name
+        if automation_id is not None:
+            args["automation_id"] = automation_id
+        if control_type is not None:
+            args["control_type"] = control_type
+        if hwnd is not None:
+            args["hwnd"] = hwnd
+        return self.execute("ui_find", **args)
+
+    def ui_invoke(
+        self,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        hwnd: int | None = None,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {}
+        if name is not None:
+            args["name"] = name
+        if automation_id is not None:
+            args["automation_id"] = automation_id
+        if control_type is not None:
+            args["control_type"] = control_type
+        if hwnd is not None:
+            args["hwnd"] = hwnd
+        return self.execute("ui_invoke", **args)
+
+    def ui_set_text(
+        self,
+        text: str,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        hwnd: int | None = None,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {"text": text}
+        if name is not None:
+            args["name"] = name
+        if automation_id is not None:
+            args["automation_id"] = automation_id
+        if control_type is not None:
+            args["control_type"] = control_type
+        if hwnd is not None:
+            args["hwnd"] = hwnd
+        return self.execute("ui_set_text", **args)
+
+    def wait_for_element(
+        self,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        hwnd: int | None = None,
+        timeout_s: float = 5.0,
+        poll_s: float = 0.25,
+    ) -> dict[str, Any] | None:
+        """Poll ``ui_find()`` until a matching enabled UI element appears."""
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            resp = self.ui_find(
+                name=name,
+                automation_id=automation_id,
+                control_type=control_type,
+                hwnd=hwnd,
+                max_results=5,
+            )
+            for elem in resp.get("elements", []):
+                if elem.get("enabled", True):
+                    return dict(elem)
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(max(0.01, poll_s))
+
+    @staticmethod
+    def normalised_element_center(
+        element: dict[str, Any],
+        screen: dict[str, Any],
+    ) -> tuple[float, float]:
+        """Convert UIA pixel center coordinates to normalised ``[0, 1]`` space."""
+        left = int(screen.get("left", 0))
+        top = int(screen.get("top", 0))
+        width = max(1, int(screen.get("width", 1920)) - 1)
+        height = max(1, int(screen.get("height", 1080)) - 1)
+        cx = int(element.get("center_x", element.get("centerX", left)))
+        cy = int(element.get("center_y", element.get("centerY", top)))
+        nx = max(0.0, min(1.0, (cx - left) / width))
+        ny = max(0.0, min(1.0, (cy - top) / height))
+        return (nx, ny)
+
     def close(self) -> None:
         return None
 
@@ -236,6 +351,12 @@ class DryRunBackend(ActuationBackend):
                 "width": args.get("width", 1920),
                 "height": args.get("height", 1080),
             }
+        if op in ("ui_tree", "ui_find"):
+            return {"elements": []}
+        if op == "ui_invoke":
+            return {"invoked": True, "method": "dryrun"}
+        if op == "ui_set_text":
+            return {"set": True}
         return {"recorded": True, "index": len(self.log) - 1}
 
 

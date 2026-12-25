@@ -261,3 +261,38 @@ class TestReplay:
         dry = DryRunBackend()
         stats = replay_plan(plan, dry, persona=persona, speed=0, verify_windows=True)
         assert len(stats.errors) == 2
+
+    def test_uia_methods_and_element_center_normalisation(self) -> None:
+        class MockUiaBackend(DryRunBackend):
+            def execute(self, op: str, **args: object) -> dict[str, object]:
+                if op == "ui_find":
+                    return {
+                        "elements": [
+                            {
+                                "name": "Send",
+                                "automationId": "btnSend",
+                                "controlType": "Button",
+                                "centerX": 960,
+                                "centerY": 540,
+                                "enabled": True,
+                            }
+                        ]
+                    }
+                return super().execute(op, **args)
+
+        backend = MockUiaBackend()
+        assert backend.ui_tree(max_depth=3)["elements"] == []
+        assert backend.ui_invoke(name="Send", control_type="Button")["invoked"] is True
+        assert backend.ui_set_text("hello@example.com", automation_id="toField")["set"] is True
+
+        elem = backend.wait_for_element(name="Send", control_type="Button", timeout_s=0.1)
+        assert elem is not None
+        nx, ny = backend.normalised_element_center(
+            elem,
+            {"left": 0, "top": 0, "width": 1921, "height": 1081},
+        )
+        assert nx == pytest.approx(0.5)
+        assert ny == pytest.approx(0.5)
+
+        dry = DryRunBackend()
+        assert dry.wait_for_element(name="Missing", timeout_s=0.01, poll_s=0.01) is None
