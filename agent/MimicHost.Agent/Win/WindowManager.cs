@@ -1,11 +1,22 @@
 using System.Diagnostics;
 using System.Runtime.InteropServices;
+using System.Text;
 
 namespace MimicHost.Agent.Win;
 
-/// <summary>Window enumeration and foreground activation.</summary>
+/// <summary>Window enumeration, inspection, and foreground activation.</summary>
 public static class WindowManager
 {
+    public sealed record WindowInfo(
+        long Handle,
+        int ProcessId,
+        string Process,
+        string Title,
+        int Left,
+        int Top,
+        int Width,
+        int Height,
+        bool Focused);
     private const int SwRestore = 9;
     private const uint ProcessQueryLimitedInformation = 0x1000;
 
@@ -75,6 +86,59 @@ public static class WindowManager
         return ok;
     }
 
+    public static List<WindowInfo> ListWindows()
+    {
+        var result = new List<WindowInfo>();
+        IntPtr foreground = GetForegroundWindow();
+
+        EnumWindows((hWnd, _) =>
+        {
+            if (!IsWindowVisible(hWnd)) return true;
+            var info = InspectWindow(hWnd, hWnd == foreground);
+            if (info is not null && (!string.IsNullOrEmpty(info.Title) || (info.Width > 0 && info.Height > 0)))
+            {
+                result.Add(info);
+            }
+            return true;
+        }, IntPtr.Zero);
+
+        return result;
+    }
+
+    public static WindowInfo? GetActiveWindow()
+    {
+        IntPtr foreground = GetForegroundWindow();
+        if (foreground == IntPtr.Zero) return null;
+        return InspectWindow(foreground, focused: true);
+    }
+
+    private static WindowInfo? InspectWindow(IntPtr hWnd, bool focused)
+    {
+        GetWindowThreadProcessId(hWnd, out uint pid);
+        string process = ProcessName(pid) ?? "";
+        int len = GetWindowTextLength(hWnd);
+        string title = "";
+        if (len > 0)
+        {
+            var sb = new StringBuilder(len + 1);
+            if (GetWindowText(hWnd, sb, sb.Capacity) > 0)
+            {
+                title = sb.ToString();
+            }
+        }
+        GetWindowRect(hWnd, out RECT rect);
+        return new WindowInfo(
+            Handle: hWnd.ToInt64(),
+            ProcessId: (int)pid,
+            Process: process,
+            Title: title,
+            Left: rect.Left,
+            Top: rect.Top,
+            Width: Math.Max(0, rect.Right - rect.Left),
+            Height: Math.Max(0, rect.Bottom - rect.Top),
+            Focused: focused);
+    }
+
     public static int? FindExplorerProcessId()
     {
         foreach (var process in Process.GetProcessesByName("explorer"))
@@ -141,6 +205,24 @@ public static class WindowManager
 
     [DllImport("kernel32.dll")]
     private static extern uint GetCurrentThreadId();
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct RECT
+    {
+        public int Left;
+        public int Top;
+        public int Right;
+        public int Bottom;
+    }
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)]
+    private static extern int GetWindowTextLength(IntPtr hWnd);
+
+    [DllImport("user32.dll")]
+    private static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
 
     [DllImport("user32.dll")]
     private static extern bool AttachThreadInput(uint idAttach, uint idAttachTo, bool attach);

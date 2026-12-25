@@ -39,14 +39,8 @@ public sealed class SendInputBackend : IInputBackend
     private const int SmCxVirtualScreen = 78;
     private const int SmCyVirtualScreen = 79;
 
-    private readonly int _left, _top, _width, _height;
-
     public SendInputBackend()
     {
-        _left = GetSystemMetrics(SmXVirtualScreen);
-        _top = GetSystemMetrics(SmYVirtualScreen);
-        _width = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
-        _height = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
     }
 
     public string Name => "sendinput";
@@ -54,8 +48,12 @@ public sealed class SendInputBackend : IInputBackend
 
     public void Move(int x, int y)
     {
-        long nx = ((long)x - _left) * 65535L / Math.Max(1, _width - 1);
-        long ny = ((long)y - _top) * 65535L / Math.Max(1, _height - 1);
+        int left = GetSystemMetrics(SmXVirtualScreen);
+        int top = GetSystemMetrics(SmYVirtualScreen);
+        int width = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
+        int height = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
+        long nx = ((long)x - left) * 65535L / Math.Max(1, width - 1);
+        long ny = ((long)y - top) * 65535L / Math.Max(1, height - 1);
         var input = new INPUT
         {
             type = InputMouse,

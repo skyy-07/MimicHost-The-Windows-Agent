@@ -69,9 +69,12 @@ public static class ProcessLauncher
                 lpAttributeList = attributeList,
             };
 
-            var commandLine = new StringBuilder($"\"{executable}\" {arguments}".TrimEnd());
+            string? applicationName = ResolveExecutable(executable);
+            string quotedExe = $"\"{(applicationName ?? executable).Replace("\"", "")}\"";
+            var commandLine = new StringBuilder(
+                string.IsNullOrEmpty(arguments) ? quotedExe : $"{quotedExe} {arguments}");
             bool created = CreateProcess(
-                executable,
+                applicationName,
                 commandLine,
                 IntPtr.Zero,
                 IntPtr.Zero,
@@ -174,6 +177,37 @@ public static class ProcessLauncher
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
+
+    private static string? ResolveExecutable(string executable)
+    {
+        if (Path.IsPathRooted(executable))
+        {
+            return executable;
+        }
+
+        if (File.Exists(executable))
+        {
+            return Path.GetFullPath(executable);
+        }
+
+        var buffer = new StringBuilder(32768);
+        uint len = SearchPath(null, executable, ".exe", (uint)buffer.Capacity, buffer, out _);
+        if (len > 0 && len < buffer.Capacity)
+        {
+            return buffer.ToString();
+        }
+
+        return null;
+    }
+
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    private static extern uint SearchPath(
+        string? path,
+        string fileName,
+        string? extension,
+        uint bufferLength,
+        StringBuilder buffer,
+        out IntPtr filePart);
 
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern bool CloseHandle(IntPtr handle);

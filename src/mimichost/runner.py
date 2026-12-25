@@ -139,7 +139,7 @@ class SimulationRunner:
                 self._take_lunch(window)
                 continue
             if self._distraction_due():
-                self._run_distraction()
+                self._run_distraction(end_limit)
                 continue
             self._run_workflow(end_limit)
             if self.now < end_limit:
@@ -182,15 +182,22 @@ class SimulationRunner:
                     break
                 self._execute(action)
             if self._distraction_due():
-                self._run_distraction()
+                self._run_distraction(end_limit)
         self._note("task_end", template.name, template=template.template_id,
                    expected_s=round(walker.stats.expected_seconds, 1))
 
-    def _run_distraction(self) -> None:
+    def _run_distraction(self, end_limit: datetime | None = None) -> None:
+        limit = end_limit if end_limit is not None else self._deadline
         template = self.scheduler.distraction_template()
         self._note("distraction", template.name, template=template.template_id)
         for node in DagWalker(template, self.seeded.stream("distraction")):
+            if (limit is not None and self.now >= limit) or len(self._inputs) >= self.config.max_events:
+                break
+            if node.app is not None and node.app is not self._current_app:
+                self._focus_or_launch(node.app)
             for action in node.actions:
+                if (limit is not None and self.now >= limit) or len(self._inputs) >= self.config.max_events:
+                    break
                 self._execute(action)
         self._next_distraction = None
 

@@ -152,3 +152,112 @@ class TestReplay:
         plan = _plan([], persona)
         with pytest.raises(ValueError):
             replay_plan(plan, DryRunBackend(), speed=-1)
+
+    def test_recording_backend_tracks_commands_and_errors(
+        self, persona: Persona, tmp_path: Path
+    ) -> None:
+        class FailingBackend(DryRunBackend):
+            def execute(self, op: str, **args: object) -> dict[str, object]:
+                self.stats.errors.append(f"boom on {op}")
+                raise AgentError(f"boom on {op}")
+
+        plan = _plan(
+            [
+                InputEvent(t_ms=0, kind=InputKind.MOUSE_MOVE, x=0.1, y=0.2),
+                InputEvent(t_ms=10, kind=InputKind.KEY_DOWN, key="a"),
+            ],
+            persona,
+        )
+        trace = tmp_path / "stats.jsonl"
+        with RecordingBackend(DryRunBackend(), trace) as recording:
+            stats = replay_plan(plan, recording, persona=persona, speed=0)
+        assert stats.commands == 2
+        assert stats.moves == 1
+        assert stats.keys == 1
+
+        fail_trace = tmp_path / "fail.jsonl"
+        with RecordingBackend(FailingBackend(), fail_trace) as recording_fail:
+            with pytest.raises(AgentError, match="boom on key"):
+                recording_fail.key("a", True)
+            assert recording_fail.stats.commands == 1
+            assert recording_fail.stats.errors == ["boom on key"]
+
+    def test_missing_app_mapping_records_error(self, persona: Persona) -> None:
+        plan = _plan(
+            [
+                InputEvent(t_ms=0, kind=InputKind.APP_LAUNCH, app="nonexistent"),
+                InputEvent(t_ms=10, kind=InputKind.APP_SWITCH, app="nonexistent"),
+            ],
+            persona,
+        )
+        backend = DryRunBackend()
+        stats = replay_plan(plan, backend, persona=persona, speed=0)
+        assert stats.launches == 0
+        assert len(stats.errors) == 2
+
+    def test_kill_switch_interrupts_long_sleep(
+        self, persona: Persona, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import mimichost.actuation.base as act_base
+
+        flag = tmp_path / "STOP"
+        policy = SafetyPolicy(kill_switch=flag)
+        plan = _plan(
+            [InputEvent(t_ms=60_000, kind=InputKind.MOUSE_MOVE, x=0.1, y=0.1)],
+            persona,
+        )
+        sleeps: list[float] = []
+
+        def fake_sleep(seconds: float) -> None:
+            sleeps.append(seconds)
+            flag.write_text("stop")
+
+        monkeypatch.setattr(act_base.time, "sleep", fake_sleep)
+        with pytest.raises(KeyboardInterrupt):
+            replay_plan(plan, DryRunBackend(), persona=persona, speed=1.0, policy=policy)
+        assert sleeps
+        assert sleeps[0] <= 0.5
+
+    def test_perception_and_window_verification(self, persona: Persona) -> None:
+        class MockPerceptionBackend(DryRunBackend):
+            def __init__(self) -> None:
+                super().__init__()
+                self.focused = False
+
+            def execute(self, op: str, **args: object) -> dict[str, object]:
+                if op == "focus":
+                    self.focused = True
+                if op == "windows":
+                    return {
+                        "windows": [
+                            {"process": "chrome.exe", "title": "Inbox", "focused": self.focused}
+                        ]
+                    }
+                if op == "active_window":
+                    if self.focused:
+                        return {"window": {"process": "chrome.exe", "title": "Inbox", "focused": True}}
+                    return {"window": None}
+                return super().execute(op, **args)
+
+        backend = MockPerceptionBackend()
+        shot = backend.screenshot(x=10, y=20, width=100, height=50)
+        assert shot["width"] == 100
+        assert shot["height"] == 50
+
+        win = backend.wait_for_window("chrome.exe", timeout_s=0.1)
+        assert win is not None
+        assert win["process"] == "chrome.exe"
+        assert backend.verify_focus("chrome.exe", retries=1, delay_s=0.01) is True
+
+        app = persona.apps[0]
+        plan = _plan(
+            [
+                InputEvent(t_ms=0, kind=InputKind.APP_LAUNCH, app=app.kind.value),
+                InputEvent(t_ms=10, kind=InputKind.APP_SWITCH, app=app.kind.value),
+            ],
+            persona,
+        )
+        # DryRunBackend returns empty windows/none active_window, so verify_windows records errors.
+        dry = DryRunBackend()
+        stats = replay_plan(plan, dry, persona=persona, speed=0, verify_windows=True)
+        assert len(stats.errors) == 2

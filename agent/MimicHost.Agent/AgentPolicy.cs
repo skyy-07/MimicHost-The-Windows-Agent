@@ -1,3 +1,6 @@
+using System.Security.Cryptography;
+using System.Text;
+
 namespace MimicHost.Agent;
 
 /// <summary>
@@ -42,7 +45,11 @@ public sealed class AgentPolicy
     public string? ValidateToken(string? presented)
     {
         if (string.IsNullOrEmpty(Token)) return null;
-        return string.Equals(Token, presented, StringComparison.Ordinal)
+        if (presented is null) return "invalid handshake token";
+
+        byte[] expectedBytes = Encoding.UTF8.GetBytes(Token);
+        byte[] presentedBytes = Encoding.UTF8.GetBytes(presented);
+        return CryptographicOperations.FixedTimeEquals(expectedBytes, presentedBytes)
             ? null
             : "invalid handshake token";
     }

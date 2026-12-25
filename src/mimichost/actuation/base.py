@@ -126,6 +126,76 @@ class ActuationBackend(ABC):
     def focus(self, match: str) -> dict[str, Any]:
         return self.execute("focus", match=match)
 
+    def windows(self) -> dict[str, Any]:
+        return self.execute("windows")
+
+    def active_window(self) -> dict[str, Any]:
+        return self.execute("active_window")
+
+    def screenshot(
+        self,
+        *,
+        x: int | None = None,
+        y: int | None = None,
+        width: int | None = None,
+        height: int | None = None,
+    ) -> dict[str, Any]:
+        args: dict[str, Any] = {}
+        if x is not None:
+            args["x"] = x
+        if y is not None:
+            args["y"] = y
+        if width is not None:
+            args["width"] = width
+        if height is not None:
+            args["height"] = height
+        return self.execute("screenshot", **args)
+
+    def wait_for_window(
+        self,
+        match: str,
+        *,
+        timeout_s: float = 5.0,
+        poll_s: float = 0.25,
+    ) -> dict[str, Any] | None:
+        """Poll ``windows()`` until a matching visible window appears."""
+        needle = match.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        deadline = time.monotonic() + max(0.0, timeout_s)
+        while True:
+            resp = self.windows()
+            for win in resp.get("windows", []):
+                proc = str(win.get("process", "")).lower()
+                title = str(win.get("title", "")).lower()
+                if needle and (needle == proc or needle in title or needle in proc):
+                    return dict(win)
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(max(0.01, poll_s))
+
+    def verify_focus(
+        self,
+        match: str,
+        *,
+        retries: int = 2,
+        delay_s: float = 0.25,
+    ) -> bool:
+        """Verify that ``match`` is the foreground window, retrying focus if needed."""
+        needle = match.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+        for attempt in range(max(1, retries + 1)):
+            active = self.active_window().get("window")
+            if isinstance(active, dict):
+                proc = str(active.get("process", "")).lower()
+                title = str(active.get("title", "")).lower()
+                if needle and (needle == proc or needle in title or needle in proc):
+                    return True
+            if attempt < retries:
+                try:
+                    self.focus(match)
+                except AgentError as exc:
+                    self.stats.errors.append(str(exc))
+                time.sleep(max(0.01, delay_s))
+        return False
+
     def close(self) -> None:
         return None
 
@@ -154,6 +224,18 @@ class DryRunBackend(ActuationBackend):
         self.stats.commands += 1
         entry = {"t": round(time.monotonic() - self._last, 4), "op": op, **args}
         self.log.append(entry)
+        if op == "windows":
+            return {"windows": []}
+        if op == "active_window":
+            return {"window": None}
+        if op == "screenshot":
+            return {
+                "png_base64": "",
+                "left": args.get("x", 0),
+                "top": args.get("y", 0),
+                "width": args.get("width", 1920),
+                "height": args.get("height", 1080),
+            }
         return {"recorded": True, "index": len(self.log) - 1}
 
 
@@ -175,7 +257,13 @@ class RecordingBackend(ActuationBackend):
     def execute(self, op: str, **args: Any) -> dict[str, Any]:
         self._fh.write(json.dumps({"op": op, **args}, default=str) + "\n")
         self._fh.flush()
-        return self.inner.execute(op, **args)
+        self.stats.commands += 1
+        before_errors = len(self.inner.stats.errors)
+        try:
+            return self.inner.execute(op, **args)
+        finally:
+            if len(self.inner.stats.errors) > before_errors:
+                self.stats.errors.extend(self.inner.stats.errors[before_errors:])
 
     def close(self) -> None:
         self._fh.close()
@@ -253,6 +341,9 @@ _KEY_ALIASES: dict[str, str] = {
 }
 
 
+_MAX_SLEEP_CHUNK_S = 0.5
+
+
 def _normalise_key(name: str) -> str:
     return _KEY_ALIASES.get(name, name)
 
@@ -264,12 +355,15 @@ def replay_plan(
     persona: Persona | None = None,
     speed: float = 1.0,
     policy: SafetyPolicy | None = None,
+    verify_windows: bool = False,
     on_event: Callable[[InputEvent, int], None] | None = None,
 ) -> BackendStats:
     """Replay a plan through ``backend`` at ``speed`` x real time.
 
     ``speed <= 0`` replays as fast as possible (useful with the dry-run
-    backend).  Returns the backend's counters.
+    backend).  When ``verify_windows`` is true, ``APP_LAUNCH`` and
+    ``APP_SWITCH`` events verify that the target window appeared or gained
+    focus before continuing.  Returns the backend's counters.
     """
     if policy is not None:
         policy.validate_plan(plan)
@@ -284,11 +378,16 @@ def replay_plan(
             policy.check_aborted()
         if speed > 0:
             target = started + (ev.t_ms / 1000.0) / speed
-            delay = target - time.monotonic()
-            if delay > 0:
-                time.sleep(delay)
+            remaining = target - time.monotonic()
+            while remaining > 0:
+                if policy is not None and policy.kill_switch is not None:
+                    time.sleep(min(remaining, _MAX_SLEEP_CHUNK_S))
+                    policy.check_aborted()
+                else:
+                    time.sleep(remaining)
+                remaining = target - time.monotonic()
         try:
-            _dispatch(backend, ev, app_execs, policy)
+            _dispatch(backend, ev, app_execs, policy, verify_windows=verify_windows)
         except PermissionError as exc:
             backend.stats.errors.append(str(exc))
         finally:
@@ -313,6 +412,8 @@ def _dispatch(
     ev: InputEvent,
     app_execs: dict[str, str],
     policy: SafetyPolicy | None,
+    *,
+    verify_windows: bool = False,
 ) -> None:
     if ev.kind is InputKind.MOUSE_MOVE:
         if ev.x is not None and ev.y is not None:
@@ -329,12 +430,33 @@ def _dispatch(
     elif ev.kind in (InputKind.KEY_DOWN, InputKind.KEY_UP):
         backend.key(_normalise_key(ev.key or ""), ev.kind is InputKind.KEY_DOWN)
     elif ev.kind is InputKind.APP_LAUNCH:
-        exe = app_execs.get(ev.app or "")
-        if exe and policy is not None:
+        app_name = ev.app or ""
+        exe = app_execs.get(app_name)
+        if not exe:
+            backend.stats.errors.append(
+                f"app_launch skipped: no executable mapped for app {app_name!r}"
+            )
+            return
+        if policy is not None:
             policy.check_launch(exe)
-        if exe:
-            backend.launch(exe)
+        backend.launch(exe)
+        if verify_windows:
+            match = exe.replace("/", "\\").rsplit("\\", 1)[-1]
+            if backend.wait_for_window(match, timeout_s=5.0) is None:
+                backend.stats.errors.append(
+                    f"app_launch verification failed: window for {match!r} did not appear"
+                )
     elif ev.kind is InputKind.APP_SWITCH:
-        exe = app_execs.get(ev.app or "")
-        if exe:
-            backend.focus(exe.replace("/", "\\").rsplit("\\", 1)[-1])
+        app_name = ev.app or ""
+        exe = app_execs.get(app_name)
+        if not exe:
+            backend.stats.errors.append(
+                f"app_switch skipped: no executable mapped for app {app_name!r}"
+            )
+            return
+        match = exe.replace("/", "\\").rsplit("\\", 1)[-1]
+        backend.focus(match)
+        if verify_windows and not backend.verify_focus(match, retries=2):
+            backend.stats.errors.append(
+                f"app_switch verification failed: {match!r} did not gain focus"
+            )
