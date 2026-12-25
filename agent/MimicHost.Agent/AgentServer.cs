@@ -343,6 +343,7 @@ public sealed class AgentServer : IDisposable
                     : AgentReply.Failure(request.Id, $"no visible window matching '{match}'");
             }
 
+<<<<<<< HEAD
             case "windows":
                 return AgentReply.Success(request.Id, new() { ["windows"] = WindowManager.ListWindows() });
 
@@ -365,6 +366,9 @@ public sealed class AgentServer : IDisposable
                     ["height"] = cap.Height,
                 });
             }
+=======
+            // "sleep" is handled in HandleClientAsync outside _dispatchLock.
+>>>>>>> b202980d3b03d26afea2c83c7396a4798aba7066
 
             case "ui_tree":
             {

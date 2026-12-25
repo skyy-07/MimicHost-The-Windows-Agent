@@ -561,12 +561,15 @@ def _dispatch(
         if policy is not None:
             policy.check_launch(exe)
         backend.launch(exe)
+<<<<<<< HEAD
         if verify_windows:
             match = exe.replace("/", "\\").rsplit("\\", 1)[-1]
             if backend.wait_for_window(match, timeout_s=5.0) is None:
                 backend.stats.errors.append(
                     f"app_launch verification failed: window for {match!r} did not appear"
                 )
+=======
+>>>>>>> b202980d3b03d26afea2c83c7396a4798aba7066
     elif ev.kind is InputKind.APP_SWITCH:
         app_name = ev.app or ""
         exe = app_execs.get(app_name)
@@ -575,9 +578,13 @@ def _dispatch(
                 f"app_switch skipped: no executable mapped for app {app_name!r}"
             )
             return
+<<<<<<< HEAD
         match = exe.replace("/", "\\").rsplit("\\", 1)[-1]
         backend.focus(match)
         if verify_windows and not backend.verify_focus(match, retries=2):
             backend.stats.errors.append(
                 f"app_switch verification failed: {match!r} did not gain focus"
             )
+=======
+        backend.focus(exe.replace("/", "\\").rsplit("\\", 1)[-1])
+>>>>>>> b202980d3b03d26afea2c83c7396a4798aba7066
