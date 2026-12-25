@@ -181,12 +181,16 @@ public static class ProcessLauncher
 
     private static string? ResolveExecutable(string executable)
     {
-        if (Path.IsPathRooted(executable))
+        if (Path.IsPathFullyQualified(executable))
         {
             return executable;
         }
 
-        if (File.Exists(executable))
+        if (File.Exists(executable) &&
+            (Path.IsPathRooted(executable) ||
+             Path.HasExtension(executable) ||
+             executable.Contains(Path.DirectorySeparatorChar) ||
+             executable.Contains(Path.AltDirectorySeparatorChar)))
         {
             return Path.GetFullPath(executable);
         }

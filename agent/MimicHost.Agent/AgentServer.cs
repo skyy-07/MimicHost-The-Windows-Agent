@@ -32,7 +32,7 @@ public sealed class AgentServer : IDisposable
     private readonly DateTime _started = DateTime.UtcNow;
     private readonly object _clientLock = new();
     private readonly object _dispatchLock = new();
-    private TcpClient? _activeClient;
+    private ClientSession? _activeSession;
     private Task? _activeTask;
     private long _activeGeneration;
     private volatile bool _abort;
@@ -51,11 +51,11 @@ public sealed class AgentServer : IDisposable
         _listener.Start();
         Log($"listening on {_listener.LocalEndpoint} backend={_input.Name}");
 
-        using var reg = cancellation.Register(() =>
+        using var cancellationRegistration = cancellation.Register(() =>
         {
             _abort = true;
-            try { _listener.Stop(); } catch (SocketException) { }
-            CloseActiveClient();
+            try { _listener.Stop(); } catch (SocketException) { } catch (ObjectDisposedException) { }
+            CancelActiveClient();
         });
 
         try
@@ -78,17 +78,25 @@ public sealed class AgentServer : IDisposable
 
                 client.NoDelay = true;
                 long generation;
-                TcpClient? previous;
+                ClientSession? previous;
                 lock (_clientLock)
                 {
                     generation = ++_activeGeneration;
-                    previous = _activeClient;
-                    _activeClient = client;
-                    _activeTask = Task.Run(() =>
+                    previous = _activeSession;
+                    var session = new ClientSession(generation);
+                    _activeSession = session;
+                    _activeTask = Task.Run(async () =>
                     {
                         using (client)
                         {
-                            HandleClient(client, generation);
+                            try
+                            {
+                                await HandleClientAsync(client, session);
+                            }
+                            finally
+                            {
+                                session.DisposeCancellation();
+                            }
                         }
                     });
                 }
@@ -96,7 +104,7 @@ public sealed class AgentServer : IDisposable
                 if (previous is not null)
                 {
                     Log("replacing active client with new connection");
-                    try { previous.Close(); } catch (SocketException) { } catch (ObjectDisposedException) { }
+                    previous.Cancel();
                 }
             }
         }
@@ -107,7 +115,7 @@ public sealed class AgentServer : IDisposable
             {
                 lastTask = _activeTask;
             }
-            CloseActiveClient();
+            CancelActiveClient();
             if (lastTask is not null)
             {
                 try { lastTask.Wait(TimeSpan.FromSeconds(2)); } catch (AggregateException) { }
@@ -125,33 +133,37 @@ public sealed class AgentServer : IDisposable
         }
     }
 
-    private void CloseActiveClient()
+    private void CancelActiveClient()
     {
-        TcpClient? current;
+        ClientSession? current;
         lock (_clientLock)
         {
-            current = _activeClient;
-            _activeClient = null;
+            current = _activeSession;
+            _activeSession = null;
         }
-        if (current is not null)
-        {
-            try { current.Close(); } catch (SocketException) { } catch (ObjectDisposedException) { }
-        }
+        current?.Cancel();
     }
 
-    private void HandleClient(TcpClient client, long generation)
+    private async Task HandleClientAsync(TcpClient client, ClientSession session)
     {
+        long generation = session.Generation;
+        var clientToken = session.Cancellation.Token;
         try
         {
+            if (_abort || !IsCurrentClient(generation) || clientToken.IsCancellationRequested)
+            {
+                return;
+            }
+
             Log($"client connected from {client.Client.RemoteEndPoint}");
             using var stream = client.GetStream();
             using var reader = new StreamReader(stream, new UTF8Encoding(false));
             using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
             bool authenticated = string.IsNullOrEmpty(_policy.Token);
 
-            while (!_abort && IsCurrentClient(generation))
+            while (!_abort && IsCurrentClient(generation) && !clientToken.IsCancellationRequested)
             {
-                string? line = reader.ReadLine();
+                string? line = await reader.ReadLineAsync(clientToken);
                 if (line is null) break;
                 if (line.Length == 0) continue;
 
@@ -192,14 +204,28 @@ public sealed class AgentServer : IDisposable
                     {
                         reply = AgentReply.Failure(request.Id, "handshake required");
                     }
+                    else if (request.Op == "sleep")
+                    {
+                        reply = CheckSessionLimit(request.Id);
+                        if (reply is null)
+                        {
+                            int ms = Math.Clamp(ArgInt(request, "ms"), 0, 60_000);
+                            await Task.Delay(ms, clientToken);
+                            reply = AgentReply.Success(request.Id);
+                        }
+                    }
                     else
                     {
                         lock (_dispatchLock)
                         {
-                            if (!IsCurrentClient(generation) || _abort) break;
+                            if (!IsCurrentClient(generation) || _abort || clientToken.IsCancellationRequested) break;
                             reply = Dispatch(request);
                         }
                     }
+                }
+                catch (OperationCanceledException) when (clientToken.IsCancellationRequested || _abort)
+                {
+                    break;
                 }
                 catch (Exception ex)
                 {
@@ -207,20 +233,24 @@ public sealed class AgentServer : IDisposable
                     reply = AgentReply.Failure(request.Id, ex.Message);
                 }
 
-                if (reply is null || !IsCurrentClient(generation)) break;
+                if (reply is null || !IsCurrentClient(generation) || clientToken.IsCancellationRequested) break;
                 writer.WriteLine(Json.Serialize(reply));
 
                 if ((reply.Ok && request.Op == "abort") ||
                     (!reply.Ok && (reply.Error?.Contains("stopping") ?? false)))
                 {
-                    try { _listener.Stop(); } catch (SocketException) { }
+                    try { _listener.Stop(); } catch (SocketException) { } catch (ObjectDisposedException) { }
                     break;
                 }
             }
         }
+        catch (OperationCanceledException) when (clientToken.IsCancellationRequested || _abort)
+        {
+            // Client was replaced or server is shutting down.
+        }
         catch (Exception ex) when (ex is IOException or SocketException or ObjectDisposedException)
         {
-            if (IsCurrentClient(generation) && !_abort)
+            if (IsCurrentClient(generation) && !clientToken.IsCancellationRequested && !_abort)
             {
                 Log($"client stream closed: {ex.Message}");
             }
@@ -229,21 +259,32 @@ public sealed class AgentServer : IDisposable
         {
             lock (_clientLock)
             {
-                if (_activeGeneration == generation)
+                if (_activeSession == session)
                 {
-                    _activeClient = null;
+                    _activeSession = null;
                 }
             }
             Log("client disconnected");
         }
     }
 
-    private AgentReply Dispatch(AgentRequest request)
+    private AgentReply? CheckSessionLimit(long requestId)
     {
         if (DateTime.UtcNow - _started > _policy.MaxSession)
         {
             _abort = true;
-            return AgentReply.Failure(request.Id, "session limit reached; stopping");
+            return AgentReply.Failure(requestId, "session limit reached; stopping");
+        }
+
+        return null;
+    }
+
+    private AgentReply Dispatch(AgentRequest request)
+    {
+        var limitError = CheckSessionLimit(request.Id);
+        if (limitError is not null)
+        {
+            return limitError;
         }
 
         var args = request.Args;
@@ -389,12 +430,7 @@ public sealed class AgentServer : IDisposable
                 });
             }
 
-            case "sleep":
-            {
-                int ms = Math.Clamp(ArgInt(request, "ms"), 0, 60_000);
-                Thread.Sleep(ms);
-                return AgentReply.Success(request.Id);
-            }
+            // "sleep" is handled in HandleClientAsync outside _dispatchLock.
 
             case "abort":
                 _abort = true;
@@ -521,8 +557,8 @@ public sealed class AgentServer : IDisposable
     public void Dispose()
     {
         _abort = true;
-        try { _listener.Stop(); } catch (SocketException) { }
-        CloseActiveClient();
+        try { _listener.Stop(); } catch (SocketException) { } catch (ObjectDisposedException) { }
+        CancelActiveClient();
         Task? lastTask;
         lock (_clientLock)
         {
@@ -533,6 +569,42 @@ public sealed class AgentServer : IDisposable
             try { lastTask.Wait(TimeSpan.FromSeconds(2)); } catch (AggregateException) { }
         }
         _input.Dispose();
+    }
+
+    private sealed class ClientSession
+    {
+        private readonly object _cancelLock = new();
+        private bool _disposed;
+
+        public ClientSession(long generation)
+        {
+            Generation = generation;
+            Cancellation = new CancellationTokenSource();
+        }
+
+        public long Generation { get; }
+        public CancellationTokenSource Cancellation { get; }
+
+        public void Cancel()
+        {
+            lock (_cancelLock)
+            {
+                if (!_disposed)
+                {
+                    Cancellation.Cancel();
+                }
+            }
+        }
+
+        public void DisposeCancellation()
+        {
+            lock (_cancelLock)
+            {
+                if (_disposed) return;
+                _disposed = true;
+                Cancellation.Dispose();
+            }
+        }
     }
 
     [DllImport("user32.dll")]
