@@ -62,6 +62,7 @@ class TestApi:
         assert sim.status_code == 200
         run_id = sim.json()["run"]["run_id"]
 
+        # Simulate _PERSONAS eviction while the run remains cached.
         with server_app._STATE_LOCK:
             server_app._PERSONAS.clear()
 
@@ -71,10 +72,13 @@ class TestApi:
 
     def test_store_run_enforces_lru_cap(self) -> None:
         import importlib
+<<<<<<< HEAD
         from datetime import datetime, timezone
 
         from mimichost.models import RunPlan
         from mimichost.persona import PersonaFactory
+=======
+>>>>>>> b202980d3b03d26afea2c83c7396a4798aba7066
 
         server_app = importlib.import_module("mimichost.server.app")
 
@@ -86,6 +90,13 @@ class TestApi:
                 server_app._RUNS.clear()
                 server_app._RUN_PERSONAS.clear()
                 server_app.MAX_RUNS_IN_MEMORY = 2
+<<<<<<< HEAD
+=======
+                from datetime import datetime, timezone
+
+                from mimichost.models import RunPlan
+                from mimichost.persona import PersonaFactory
+>>>>>>> b202980d3b03d26afea2c83c7396a4798aba7066
 
                 persona = PersonaFactory(seed=11).create(persona_id="P-LRU", display_name="LRU")
                 now = datetime(2026, 3, 4, 9, 0, tzinfo=timezone.utc)

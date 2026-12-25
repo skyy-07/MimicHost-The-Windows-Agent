@@ -217,6 +217,7 @@ class TestReplay:
             replay_plan(plan, DryRunBackend(), persona=persona, speed=1.0, policy=policy)
         assert sleeps
         assert sleeps[0] <= 0.5
+<<<<<<< HEAD
 
     def test_perception_and_window_verification(self, persona: Persona) -> None:
         class MockPerceptionBackend(DryRunBackend):
@@ -296,3 +297,5 @@ class TestReplay:
 
         dry = DryRunBackend()
         assert dry.wait_for_element(name="Missing", timeout_s=0.01, poll_s=0.01) is None
+=======
+>>>>>>> b202980d3b03d26afea2c83c7396a4798aba7066
