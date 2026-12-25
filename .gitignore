@@ -11,7 +11,7 @@ dist/
 .ruff_cache/
 .coverage
 htmlcov/
-tests/
+
 # Local artefacts
 data/*.duckdb
 data/*.db
