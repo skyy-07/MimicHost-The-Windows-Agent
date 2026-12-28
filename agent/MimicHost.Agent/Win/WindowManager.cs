@@ -90,11 +90,13 @@ public static class WindowManager
     {
         var result = new List<WindowInfo>();
         IntPtr foreground = GetForegroundWindow();
+        // One process lookup per PID instead of one per top-level window.
+        var processNames = new Dictionary<uint, string?>();
 
         EnumWindows((hWnd, _) =>
         {
             if (!IsWindowVisible(hWnd)) return true;
-            var info = InspectWindow(hWnd, hWnd == foreground);
+            var info = InspectWindow(hWnd, hWnd == foreground, processNames);
             if (info is not null && (!string.IsNullOrEmpty(info.Title) || (info.Width > 0 && info.Height > 0)))
             {
                 result.Add(info);
@@ -112,10 +114,19 @@ public static class WindowManager
         return InspectWindow(foreground, focused: true);
     }
 
-    private static WindowInfo? InspectWindow(IntPtr hWnd, bool focused)
+    private static WindowInfo? InspectWindow(
+        IntPtr hWnd,
+        bool focused,
+        Dictionary<uint, string?>? processCache = null)
     {
         GetWindowThreadProcessId(hWnd, out uint pid);
-        string process = ProcessName(pid) ?? "";
+        string? processName;
+        if (processCache is null || !processCache.TryGetValue(pid, out processName))
+        {
+            processName = ProcessName(pid);
+            processCache?.Add(pid, processName);
+        }
+        string process = processName ?? "";
         int len = GetWindowTextLength(hWnd);
         string title = "";
         if (len > 0)

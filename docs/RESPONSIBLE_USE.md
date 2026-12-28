@@ -110,6 +110,21 @@ fictional names and example.com addresses, but treat generated artefacts as
 * delete them according to your engagement's retention policy;
 * do not mix them with real user telemetry without a documented label.
 
+### Screenshots and OCR/vision processing
+
+Perception features capture desktop screenshots via the Windows agent.  Local
+OCR (`Windows.Media.Ocr` or Tesseract) keeps pixels on the host, but treat
+captured screenshots, OCR text, and transition findings as sensitive artefacts:
+they can contain customer records, email contents, credentials on screen, or
+other personal data.  Store them only inside the range/engagement boundary.
+
+`VisionEndpointClient` is **opt-in** and uploads every screenshot it is given
+to the configured HTTP endpoint.  Keep it disabled unless the engagement
+explicitly authorises that transfer; prefer a local model endpoint on
+`127.0.0.1`; never send customer, personal, credential, or regulated data to a
+third-party service.  Screenshot upload is a data egress path just like any
+other network transfer and must be covered by your rules of engagement.
+
 ## Detection and disclosure
 
 If you are evaluating a defence product, tell the vendor or the defending team

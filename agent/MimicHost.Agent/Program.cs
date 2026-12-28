@@ -1,7 +1,9 @@
 using System.Net;
 using MimicHost.Agent;
 using MimicHost.Agent.Input;
+using MimicHost.Agent.Win;
 
+DpiAwareness.Enable();
 var options = Options.Parse(args);
 
 if (options.ShowHelp)

@@ -62,8 +62,18 @@ A reply is `{"id": n, "ok": true, "data": {...}}` or
 | `text` | `text` | Convenience path for literal text (the replay engine normally emits individual key events). |
 | `launch` | `executable`, `arguments` | Policy-checked on both sides. |
 | `focus` | `match` | Brings the first visible window whose title contains `match` to the foreground. |
+| `screenshot` | optional `x`, `y`, `width`, `height` | Captures the virtual desktop (or a region) as base64 PNG plus screen geometry. |
+| `ui_tree` | optional `hwnd`, `max_depth`, `max_nodes` | Returns a bounded UIA control tree for the foreground/selected window. |
+| `ui_find` | `name`, `automation_id`, `control_type`, optional `hwnd`, `max_depth`, `max_results` | Finds matching UIA controls with bounding boxes and enabled/offscreen flags. |
+| `ui_invoke` | selector fields | Invokes/toggles/selects a matching enabled UIA control via UIA patterns. |
+| `ui_set_text` | `text` + selector fields | Sets text through `ValuePattern`; fails if the control is read-only. |
 | `sleep` | `ms` | Agent-side wait, clamped to 60 s. |
 | `abort` | — | Stops the agent loop. |
+
+The Python client sets `TCP_NODELAY` on the loopback socket so small
+interactive commands are not delayed by Nagle coalescing.  The agent enables
+PerMonitorV2 DPI awareness at startup so screenshots, UIA rectangles and
+`SendInput` all use physical pixels on high-DPI or mixed-monitor desktops.
 
 Coordinates on the wire are normalised so a plan generated for 1920×1080
 replays correctly on a 2560×1440 desktop. The agent converts them to absolute
@@ -196,6 +206,32 @@ That is exit code 2, not a warning you can click through.
 
 A JSONL trace is written next to the plan (`runs/plan.trace.jsonl`) by the
 `RecordingBackend`, so every command sent to the agent is auditable.
+
+## 6.1 Perception, OCR and verified transitions
+
+Replay can verify screen state at `APP_LAUNCH`, `APP_SWITCH` and `MARK`
+boundaries when an `OcrEngine` and/or `VisionEndpointClient` is configured:
+
+```python
+from mimichost.perception import ScreenStateVerifier, create_default_ocr_engine
+
+verifier = ScreenStateVerifier(ocr_engine=create_default_ocr_engine())
+stats = replay_plan(
+    plan,
+    backend,
+    persona=persona,
+    speed=1.0,
+    policy=policy,
+    state_verifier=verifier,
+    verify_screen_transitions=True,
+)
+```
+
+Unexpected dialogs, error banners, loading timeouts and perception failures are
+recorded in `backend.stats.errors` and raise `ScreenStateTransitionError` by
+default so the next step is blocked (`abort_on_state_error=False` records and
+continues).  OCR, target grounding and opt-in vision-endpoint privacy details
+are in [PERCEPTION.md](PERCEPTION.md).
 
 ## 7. Kill switch and session limits
 

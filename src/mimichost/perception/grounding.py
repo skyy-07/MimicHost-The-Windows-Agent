@@ -616,7 +616,14 @@ class GroundedPointerController:
             return GroundedActionResult(ok=False, error="target could not be resolved")
 
         if self.state_verifier is not None and expect is not None and before_frame is None:
-            before_frame = self.state_verifier.capture_frame(backend)
+            try:
+                before_frame = self.state_verifier.capture_frame(backend)
+            except Exception as exc:
+                return GroundedActionResult(
+                    ok=False,
+                    target=resolved,
+                    error=f"pre-action screenshot failed: {type(exc).__name__}: {exc}",
+                )
 
         move_result = self.move_to_target(
             backend,

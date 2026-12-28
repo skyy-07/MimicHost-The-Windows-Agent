@@ -9,6 +9,7 @@ from mimichost.actuation.base import (
     DryRunBackend,
     RecordingBackend,
     SafetyPolicy,
+    ScreenStateTransitionError,
     replay_plan,
 )
 from mimichost.actuation.protocol import PROTOCOL_VERSION, AgentError, Reply, Request
@@ -24,5 +25,6 @@ __all__ = [
     "Reply",
     "Request",
     "SafetyPolicy",
+    "ScreenStateTransitionError",
     "replay_plan",
 ]
