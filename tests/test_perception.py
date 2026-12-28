@@ -939,3 +939,35 @@ class TestScreenStateVerifier:
         assert capture_res.ok is False
         assert capture_res.status == "capture_unavailable"
         assert "screenshot capture failed" in capture_res.message
+
+
+def test_grounding_resolver_contains_perception_failures(persona: Persona) -> None:
+    class _BrokenBackend(DryRunBackend):
+        def execute(self, op: str, **args: Any) -> dict[str, Any]:
+            if op in {"ui_find", "screenshot"}:
+                raise OSError("desktop unavailable")
+            return super().execute(op, **args)
+
+    class _BrokenOcr(OcrEngine):
+        name = "broken"
+
+        def recognize(self, png_bytes: bytes) -> OcrResult:
+            raise RuntimeError("ocr crashed")
+
+    class _BrokenVision(VisionEndpointClient):
+        def __init__(self) -> None:
+            super().__init__(VisionEndpointConfig(url="http://127.0.0.1:9/x"))
+
+        def locate(self, png_bytes: bytes, description: str, **kwargs: Any) -> Any:
+            raise TimeoutError("vision down")
+
+    backend = _BrokenBackend()
+    resolver = GroundingResolver(ocr_engine=_BrokenOcr(), vision_client=_BrokenVision())
+    spec = TargetSpec(name="Approve", label="Approve")
+    assert resolver.resolve(backend, spec) is None
+    assert resolver.wait_for_target(backend, spec, timeout_s=0.0) is None
+
+    controller = GroundedPointerController(persona=persona, resolver=resolver)
+    result = controller.click_target(backend, spec)
+    assert result.ok is False
+    assert "target could not be resolved" in result.error

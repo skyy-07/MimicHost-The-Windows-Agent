@@ -302,7 +302,10 @@ class GroundingResolver:
             or target.automation_id is not None
             or target.control_type is not None
         ):
-            uia_hit = self._resolve_uia(backend, target, screen=screen)
+            try:
+                uia_hit = self._resolve_uia(backend, target, screen=screen)
+            except Exception:
+                uia_hit = None
             if uia_hit is not None:
                 return uia_hit
 
@@ -310,12 +313,15 @@ class GroundingResolver:
         if self.ocr_engine is None and self.vision_client is None:
             return None
 
-        if target.region is not None:
-            rx, ry, rw, rh = target.region
-            shot = backend.screenshot(x=rx, y=ry, width=rw, height=rh)
-        else:
-            shot = backend.screenshot()
-        frame = ScreenshotFrame.from_backend_response(shot)
+        try:
+            if target.region is not None:
+                rx, ry, rw, rh = target.region
+                shot = backend.screenshot(x=rx, y=ry, width=rw, height=rh)
+            else:
+                shot = backend.screenshot()
+            frame = ScreenshotFrame.from_backend_response(shot)
+        except Exception:
+            frame = None
         if frame is None:
             return None
 
@@ -329,12 +335,19 @@ class GroundingResolver:
         # 3. Try local OCR label matching.
         search_label = target.search_label
         if self.ocr_engine is not None and search_label:
-            ocr_result = self.ocr_engine.recognize(frame.png_bytes)
-            match = match_ocr_text(
-                search_label,
-                ocr_result,
-                min_confidence=target.min_confidence,
-                min_match_score=target.min_match_score,
+            try:
+                ocr_result = self.ocr_engine.recognize(frame.png_bytes)
+            except Exception:
+                ocr_result = None
+            match = (
+                match_ocr_text(
+                    search_label,
+                    ocr_result,
+                    min_confidence=target.min_confidence,
+                    min_match_score=target.min_match_score,
+                )
+                if ocr_result is not None
+                else None
             )
             if match is not None:
                 elem = match.bbox.to_element_dict(
@@ -362,12 +375,15 @@ class GroundingResolver:
         # 4. Try configurable vision model endpoint for descriptions or missed labels.
         description = target.visual_description or search_label
         if self.vision_client is not None and description:
-            vision_match = self.vision_client.locate(
-                frame.png_bytes,
-                description,
-                image_width=frame.width,
-                image_height=frame.height,
-            )
+            try:
+                vision_match = self.vision_client.locate(
+                    frame.png_bytes,
+                    description,
+                    image_width=frame.width,
+                    image_height=frame.height,
+                )
+            except Exception:
+                vision_match = None
             if vision_match is not None and vision_match.confidence >= target.min_confidence:
                 elem = vision_match.bbox.to_element_dict(
                     name=vision_match.label,
@@ -607,11 +623,17 @@ class GroundedPointerController:
         on_event: Callable[[MouseEvent], None] | None = None,
     ) -> GroundedActionResult:
         """Resolve (if needed), move along a human trajectory, click, and verify state."""
-        resolved = (
-            target
-            if isinstance(target, GroundedTarget)
-            else self.resolver.resolve(backend, target, screen=screen)
-        )
+        try:
+            resolved = (
+                target
+                if isinstance(target, GroundedTarget)
+                else self.resolver.resolve(backend, target, screen=screen)
+            )
+        except Exception as exc:
+            return GroundedActionResult(
+                ok=False,
+                error=f"target resolution failed: {type(exc).__name__}: {exc}",
+            )
         if resolved is None:
             return GroundedActionResult(ok=False, error="target could not be resolved")
 
@@ -653,11 +675,18 @@ class GroundedPointerController:
 
         transition: TransitionResult | None = None
         if self.state_verifier is not None and expect is not None:
-            transition = self.state_verifier.verify_transition(
-                backend,
-                expect,
-                before_frame=before_frame,
-            )
+            try:
+                transition = self.state_verifier.verify_transition(
+                    backend,
+                    expect,
+                    before_frame=before_frame,
+                )
+            except Exception as exc:
+                transition = TransitionResult(
+                    ok=False,
+                    status="perception_error",
+                    message=f"verification failed: {type(exc).__name__}: {exc}",
+                )
             return GroundedActionResult(
                 ok=transition.ok,
                 target=resolved,
