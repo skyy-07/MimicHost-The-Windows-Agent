@@ -29,7 +29,7 @@ from mimichost.kinematics.tremor import PinkNoise, TremorModel
 from mimichost.kinematics.windmouse import windmouse_params_for_distance, windmouse_path
 from mimichost.models import Persona, clamp
 
-__all__ = ["MouseEvent", "PointerModel", "PointingResult"]
+__all__ = ["Desktop", "MouseEvent", "PointerModel", "PointingResult"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,6 +70,9 @@ class _Desktop:
 
     def clamp_point(self, p: tuple[float, float]) -> tuple[float, float]:
         return (clamp(p[0], 0.0, self.width - 1.0), clamp(p[1], 0.0, self.height - 1.0))
+
+
+Desktop = _Desktop
 
 
 class PointerModel:
