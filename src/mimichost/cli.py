@@ -21,6 +21,22 @@ from mimichost.actuation import (
     replay_plan,
 )
 from mimichost.models import Persona
+from mimichost.office import (
+    OfficeTaskRunner,
+    OfficeWorkflow,
+    PaceConfig,
+    load_jobs,
+    load_workflow,
+)
+from mimichost.perception import (
+    GroundedTarget,
+    GroundingResolver,
+    ScreenStateVerifier,
+    TargetSpec,
+    TransitionExpectation,
+    TransitionResult,
+    create_default_ocr_engine,
+)
 from mimichost.persona import PersonaFactory
 from mimichost.runner import SimulationRunner
 from mimichost.telemetry import (
@@ -275,6 +291,251 @@ def export_telemetry(
         for e in events:
             fh.write(e.model_dump_json() + "\n")
     console.print(f"wrote {len(events)} telemetry events → {out}")
+
+
+class _DryRunResolver(GroundingResolver):
+    """Synthetic UIA resolver used only with the dry-run backend."""
+
+    def __init__(self) -> None:
+        super().__init__()
+
+    def resolve(
+        self,
+        backend: object,
+        target: TargetSpec,
+        *,
+        screen: dict[str, int] | None = None,
+    ) -> GroundedTarget | None:
+        screen_info = dict(screen or self.default_screen)
+        elem = {
+            "name": target.name or target.label or target.visual_description or "dryrun",
+            "left": 100.0,
+            "top": 100.0,
+            "right": 260.0,
+            "bottom": 140.0,
+            "width": 160.0,
+            "height": 40.0,
+            "enabled": True,
+            "offscreen": False,
+        }
+        return GroundedTarget(
+            source="uia",
+            element=elem,
+            screen=screen_info,
+            normalised_center=(
+                (100.0 + 260.0) / 2.0 / screen_info["width"],
+                (100.0 + 140.0) / 2.0 / screen_info["height"],
+            ),
+            width_px=160.0,
+            height_px=40.0,
+            matched_text=str(elem["name"]),
+        )
+
+    def wait_for_target(
+        self,
+        backend: object,
+        target: TargetSpec,
+        *,
+        screen: dict[str, int] | None = None,
+        timeout_s: float = 0.0,
+        poll_s: float = 0.25,
+    ) -> GroundedTarget | None:
+        return self.resolve(backend, target, screen=screen)
+
+
+class _DryRunVerifier(ScreenStateVerifier):
+    """Synthetic verifier used only with the dry-run backend."""
+
+    def capture_frame(self, backend: object, *, region: object = None) -> None:
+        return None
+
+    def verify_transition(
+        self,
+        backend: object,
+        expectation: TransitionExpectation | None = None,
+        *,
+        before_frame: object = None,
+        before_ocr: object = None,
+        region: object = None,
+    ) -> TransitionResult:
+        return TransitionResult(ok=True, status="ok", changed=True)
+
+
+class _DryRunBackendWithWindow(DryRunBackend):
+    """Dry-run backend that reports a plausible active window for validation."""
+
+    def __init__(self, window: str | None = None) -> None:
+        super().__init__()
+        self._window = window or "dryrun"
+
+    def execute(self, op: str, **args: object) -> dict[str, object]:
+        if op == "focus":
+            match = str(args.get("match", "")).strip()
+            if match:
+                self._window = match
+        if op == "active_window":
+            return {
+                "window": {
+                    "process": self._window,
+                    "title": self._window,
+                    "focused": True,
+                }
+            }
+        if op == "windows":
+            return {
+                "windows": [
+                    {
+                        "process": self._window,
+                        "title": self._window,
+                        "focused": True,
+                        "width": 1920,
+                        "height": 1080,
+                    }
+                ]
+            }
+        return super().execute(op, **args)
+
+    def wait_for_window(
+        self,
+        match: str,
+        *,
+        timeout_s: float = 5.0,
+        poll_s: float = 0.25,
+    ) -> dict[str, object] | None:
+        self._window = match
+        return {"process": match, "title": match, "focused": True, "width": 1920, "height": 1080}
+
+    def wait_for_element(
+        self,
+        *,
+        name: str | None = None,
+        automation_id: str | None = None,
+        control_type: str | None = None,
+        hwnd: int | None = None,
+        timeout_s: float = 5.0,
+        poll_s: float = 0.25,
+    ) -> dict[str, object] | None:
+        return {
+            "name": name or automation_id or "dryrun",
+            "control_type": control_type or "Button",
+            "enabled": True,
+            "offscreen": False,
+        }
+
+
+def _load_office_workflow(path: Path) -> OfficeWorkflow:
+    try:
+        return load_workflow(path)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+
+@app.command("run-job")
+def run_job(
+    workflow: Path = typer.Option(..., "--workflow", exists=True, help="JSON office workflow."),
+    jobs: Path = typer.Option(..., "--jobs", exists=True, help="CSV/TSV/JSON/JSONL/XLSX/EML job input."),
+    persona_id: str | None = typer.Option(None, "--persona", help="Persona id from the cohort."),
+    seed: int = typer.Option(20260101, "--seed", help="Persona cohort seed."),
+    limit: int | None = typer.Option(None, "--limit", min=1, help="Maximum records to process."),
+    live: bool = typer.Option(False, "--live", help="Drive the Windows agent (requires --arm)."),
+    arm: bool = typer.Option(False, "--arm", help="Confirm you are on an authorised lab host."),
+    allow: list[str] = typer.Option([], "--allow", help="Executable allow-list entry (repeatable)."),
+    port: int = typer.Option(8787, "--port", help="Agent TCP port."),
+    token: str | None = typer.Option(None, "--token", help="Agent handshake token."),
+    kill_switch: Path | None = typer.Option(None, "--kill-switch", help="Abort when this file exists."),
+    speed: float = typer.Option(1.0, "--speed", help="Execution speed multiplier (0 = as fast as possible)."),
+    pace: bool = typer.Option(False, "--pace", help="Use persona-keystroke and fatigue pacing."),
+    local_ocr: bool = typer.Option(False, "--local-ocr", help="Enable local OCR fallback for grounding/verification."),
+    out: Path | None = typer.Option(None, "--out", help="Write the run report JSON."),
+) -> None:
+    """Execute a closed-loop office workflow over structured job records."""
+    if live and not arm:
+        console.print(
+            Panel(
+                "Refusing to drive a live host without [bold]--arm[/bold]. "
+                "This software sends real mouse and keyboard input; use it only on "
+                "systems you own or are explicitly authorised to test.",
+                title="Safety interlock",
+                border_style="red",
+            )
+        )
+        raise typer.Exit(code=2)
+    if not live and arm:
+        console.print("[yellow]--arm ignored in dry-run mode (no live input is sent).[/yellow]")
+
+    persona = _load_persona(persona_id, seed)
+    office_workflow = _load_office_workflow(workflow)
+    try:
+        batch = load_jobs(jobs, limit=limit)
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    if live and arm:
+        allowed = frozenset(a.lower() for a in allow)
+        allow_launch = bool(allow)
+    else:
+        # Dry-run never launches processes, so allow workflow-mapped apps to
+        # validate the whole plan without weakening the live policy.
+        allowed = frozenset(
+            {a.lower() for a in allow}
+            | {exe.lower() for exe in office_workflow.apps.values()}
+        )
+        allow_launch = True
+    policy = SafetyPolicy(
+        allowed_executables=allowed,
+        allow_launch=allow_launch,
+        kill_switch=kill_switch,
+    )
+    backend: DryRunBackend | AgentBackend
+    resolver: GroundingResolver
+    verifier: ScreenStateVerifier
+    if live and arm:
+        backend = AgentBackend(port=port, token=token)
+        ocr = create_default_ocr_engine() if local_ocr else None
+        resolver = GroundingResolver(ocr_engine=ocr)
+        verifier = ScreenStateVerifier(ocr_engine=ocr)
+    else:
+        backend = _DryRunBackendWithWindow(office_workflow.window)
+        resolver = _DryRunResolver()
+        verifier = _DryRunVerifier()
+
+    runner = OfficeTaskRunner(
+        backend,
+        office_workflow,
+        persona=persona,
+        resolver=resolver,
+        state_verifier=verifier,
+        policy=policy,
+        pace=PaceConfig(enabled=pace, fatigue_pacing=pace),
+        speed=speed,
+        strict_templates=True,
+    )
+    try:
+        report = runner.run(batch)
+    finally:
+        if isinstance(backend, AgentBackend):
+            backend.close()
+
+    table = Table(title=f"Office job {report.run_id}", show_header=True)
+    table.add_column("metric")
+    table.add_column("value", justify="right")
+    table.add_row("workflow", office_workflow.id)
+    table.add_row("backend", "dry-run" if report.dry_run else "windows-agent")
+    table.add_row("records", f"{report.processed}/{report.total_records}")
+    table.add_row("succeeded", str(report.succeeded))
+    table.add_row("failed", str(report.failed))
+    table.add_row("aborted", str(report.aborted))
+    table.add_row("duration", f"{report.duration_s:.2f}s")
+    console.print(table)
+    for job in report.jobs:
+        if job.status != "ok":
+            console.print(f"[red]{job.record_id}: {job.status} — {job.error}[/red]")
+    if out is not None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
+        console.print(f"report written to [bold]{out}[/bold]")
+    if report.failed or report.aborted:
+        raise typer.Exit(code=1)
 
 
 @app.command()

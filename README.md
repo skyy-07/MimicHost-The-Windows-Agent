@@ -144,6 +144,7 @@ GET  /api/runs
 | --- | --- |
 | `mimichost personas` | Generate a cohort and its communication graph. |
 | `mimichost simulate` | Simulate a session; optionally replay at `--speed`. |
+| `mimichost run-job` | Execute a closed-loop office workflow over CSV/Excel/ticket/email jobs (dry-run by default, `--live --arm` on Windows). |
 | `mimichost score` | Compare a plan against a reference plan or synthetic baseline. |
 | `mimichost ingest` | Normalise EVTX / CSV / JSONL into DuckDB. |
 | `mimichost export-telemetry` | Project a plan onto Sysmon-shaped events. |
@@ -179,6 +180,8 @@ but individually detectable, `≥ 55` suspicious, below that detectable.
 | --- | --- |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Data flow, single clock, determinism, models, scoring, extension points. |
 | [ACTUATION.md](docs/ACTUATION.md) | Wire protocol, Windows agent, input backends, safety interlocks, troubleshooting. |
+| [PERCEPTION.md](docs/PERCEPTION.md) | UIA/OCR/vision grounding, screen-state verification, optional dependencies, privacy. |
+| [OFFICE_RUNNER.md](docs/OFFICE_RUNNER.md) | Structured job inputs, closed-loop office workflows, retries/popups/pacing, reports. |
 | [WORKFLOWS.md](docs/WORKFLOWS.md) | Workflow DAG authoring, action kinds, UI regions, content placeholders. |
 | [RESPONSIBLE_USE.md](docs/RESPONSIBLE_USE.md) | Authorised use, prohibited use, safety controls, data handling. |
 | [agent/MimicHost.Agent/README.md](agent/MimicHost.Agent/README.md) | Build and run the .NET 8 Windows agent. |
@@ -193,11 +196,14 @@ src/mimichost/
   kinematics/          minimum-jerk, WindMouse, tremor, Fitts pointer, QWERTY typing
   runner.py            single-clock integration of every subsystem
   actuation/           protocol, replay, safety policy, dry-run/agent/recording backends
+  perception/          UIA/OCR/vision grounding, trajectories, screen-state verification
+  office/              structured job loaders, declarative workflows, closed-loop runner
   telemetry/           EVTX/CSV/JSONL normalisation, DuckDB store, KS/Wasserstein metrics
   server/              FastAPI app + static dashboard
   cli.py               Typer entry point
 agent/MimicHost.Agent/ .NET 8 Windows actuation agent (SendInput / Interception)
-tests/                 120 tests across kinematics, planner, metrics, actuation, API
+examples/office/       sample invoice workflow and CSV job batch
+tests/                 160+ tests across kinematics, planner, metrics, actuation, perception, office, API
 docs/                  architecture, actuation, responsible use, workflow authoring
 ```
 

@@ -139,6 +139,11 @@ class ActuationBackend(ABC):
         self.stats.keys += 1
         return self.execute("key", key=key, down=down)
 
+    def text(self, text: str) -> dict[str, Any]:
+        """Send literal text via the OS Unicode path (fast, non-kinematic)."""
+        self.stats.keys += len(text)
+        return self.execute("text", text=text)
+
     def launch(self, executable: str, arguments: str = "") -> dict[str, Any]:
         self.stats.launches += 1
         return self.execute("launch", executable=executable, arguments=arguments)

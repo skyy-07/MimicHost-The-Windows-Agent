@@ -1,0 +1,46 @@
+{
+  "id": "invoice-approval",
+  "name": "Review and approve invoices",
+  "window": "notepad.exe",
+  "apps": {
+    "notepad": "notepad.exe"
+  },
+  "steps": [
+    {
+      "id": "open",
+      "kind": "launch",
+      "app": "notepad",
+      "match": "notepad.exe",
+      "timeout_s": 10.0,
+      "expect": {
+        "expect_text": ["Notepad"],
+        "timeout_s": 5.0
+      }
+    },
+    {
+      "id": "draft-approval",
+      "kind": "type_text",
+      "label": "Enter approval note",
+      "text": "Approve invoice {id} for {customer} ({amount})\n"
+    },
+    {
+      "id": "save",
+      "kind": "hotkey",
+      "keys": ["ctrl", "s"]
+    },
+    {
+      "id": "approve",
+      "kind": "click",
+      "label": "Click Approve",
+      "target": {
+        "name": "Approve",
+        "label": "Approve",
+        "control_type": "Button"
+      },
+      "expect": {
+        "expect_text": ["Approved {id}"],
+        "timeout_s": 5.0
+      }
+    }
+  ]
+}
