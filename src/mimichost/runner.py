@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import random
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 
@@ -33,6 +34,7 @@ from mimichost.models import (
     RunPlan,
     Seeded,
     TimelineEvent,
+    WorkflowTemplate,
 )
 from mimichost.persona.circadian import CircadianEngine, DayWindow
 from mimichost.planner.catalog import UI_MAP, Region
@@ -69,13 +71,21 @@ class SimulationRunner:
         *,
         seed: int | None = None,
         config: SimulationConfig | None = None,
+        templates: Sequence[WorkflowTemplate] | None = None,
+        ui_map: Mapping[AppKind, Mapping[str, Region]] | None = None,
     ) -> None:
         self.persona = persona
         self.seed = seed if seed is not None else persona.seed
         self.config = config or SimulationConfig()
         self.seeded = Seeded(self.seed)
         self.circadian = CircadianEngine(persona)
-        self.scheduler = SessionScheduler(persona, self.seeded.stream("policy"), self.circadian)
+        self._ui_map: Mapping[AppKind, Mapping[str, Region]] = ui_map if ui_map is not None else UI_MAP
+        self.scheduler = SessionScheduler(
+            persona,
+            self.seeded.stream("policy"),
+            self.circadian,
+            templates=templates,
+        )
         self.keyboard = KeyboardModel(persona, self.seeded.stream("typing"))
         self.pointer = PointerModel(persona, self.seeded.stream("pointer"))
         self._content_rng = self.seeded.stream("content")
@@ -271,7 +281,7 @@ class SimulationRunner:
 
     def _region(self, name: str | None, app: AppKind | None) -> Region:
         app = app or self._current_app or AppKind.BROWSER
-        mapping = UI_MAP.get(app) or UI_MAP[AppKind.BROWSER]
+        mapping = self._ui_map.get(app) or UI_MAP.get(app) or UI_MAP[AppKind.BROWSER]
         if name and name in mapping:
             return mapping[name]
         return mapping.get("page_body") or next(iter(mapping.values()))

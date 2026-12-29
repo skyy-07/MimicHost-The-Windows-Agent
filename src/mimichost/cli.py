@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import typer
@@ -19,6 +19,20 @@ from mimichost.actuation import (
     RecordingBackend,
     SafetyPolicy,
     replay_plan,
+)
+from mimichost.mining import (
+    ApprovalRequiredError,
+    ApprovalStatus,
+    ArtifactValidationError,
+    MinedBundle,
+    MinedWorkflowArtifact,
+    MiningConfig,
+    load_mined_bundle,
+    load_session_traces,
+    load_workflow_artifact,
+    mine_traces,
+    save_mined_artifacts,
+    update_artifact_approval,
 )
 from mimichost.models import Persona
 from mimichost.office import (
@@ -38,7 +52,8 @@ from mimichost.perception import (
     create_default_ocr_engine,
 )
 from mimichost.persona import PersonaFactory
-from mimichost.runner import SimulationRunner
+from mimichost.planner.loader import load_mined_catalog
+from mimichost.runner import SimulationConfig, SimulationRunner
 from mimichost.telemetry import (
     TelemetryStore,
     load_plan,
@@ -536,6 +551,223 @@ def run_job(
         console.print(f"report written to [bold]{out}[/bold]")
     if report.failed or report.aborted:
         raise typer.Exit(code=1)
+
+
+def _print_mined_summary(bundle: MinedBundle) -> None:
+    table = Table(title=f"Mined bundle — {bundle.bundle_id}", show_header=True)
+    for col, just in (
+        ("Template ID", "left"),
+        ("Apps", "left"),
+        ("Nodes", "right"),
+        ("Loops", "right"),
+        ("Support", "right"),
+        ("Confidence", "right"),
+        ("Status", "left"),
+    ):
+        table.add_column(col, justify=just)  # type: ignore[arg-type]
+    for wf in bundle.workflows:
+        apps = ", ".join(wf.stats.get("apps", []))
+        status = wf.approval.status
+        styled = (
+            f"[green]{status}[/green]"
+            if status == "approved"
+            else f"[red]{status}[/red]"
+            if status == "rejected"
+            else f"[yellow]{status}[/yellow]"
+        )
+        table.add_row(
+            wf.template.template_id,
+            apps or "—",
+            str(len(wf.template.nodes)),
+            str(len(wf.detected_loops)),
+            str(wf.support),
+            f"{wf.confidence:.2f}",
+            styled,
+        )
+    console.print(table)
+    console.print(
+        f"UI map: {bundle.ui_map.total_targets()} target(s) · "
+        f"approval status: [bold]{bundle.ui_map.approval.status}[/bold]"
+    )
+
+
+@app.command()
+def mine(
+    traces: list[Path] = typer.Option(..., "--trace", exists=True, help="Session trace JSON/JSONL (repeatable)."),
+    out_dir: Path = typer.Option(Path("runs/mined"), "--out-dir", "-o", help="Output directory for JSON artifacts."),
+    idle_gap_s: float = typer.Option(30.0, "--idle-gap-s", min=0.1, help="Idle gap (seconds) to split segments."),
+    min_workflow_support: int = typer.Option(2, "--min-support", min=1, help="Minimum workflow occurrences."),
+    min_node_support: int = typer.Option(2, "--min-node-support", min=1, help="Minimum node occurrences."),
+    min_edge_support: int = typer.Option(1, "--min-edge-support", min=1, help="Minimum edge occurrences."),
+    min_region_support: int = typer.Option(2, "--min-region-support", min=1, help="Minimum UI target observations."),
+    min_sequence_length: int = typer.Option(2, "--min-length", min=1, help="Minimum nodes per workflow."),
+    split_on_app: bool = typer.Option(False, "--split-on-app", help="Split segments on app transitions."),
+    redact_text: bool = typer.Option(False, "--redact-text", help="Replace typed text with placeholders."),
+) -> None:
+    """Mine workflow templates and UI regions from authorised session traces."""
+    cfg = MiningConfig(
+        idle_gap_ms=idle_gap_s * 1000.0,
+        min_workflow_support=min_workflow_support,
+        min_node_support=min_node_support,
+        min_edge_support=min_edge_support,
+        min_region_support=min_region_support,
+        min_sequence_length=min_sequence_length,
+        split_on_app_transition=split_on_app,
+        redact_text=redact_text,
+    )
+    try:
+        loaded = load_session_traces(traces)
+        bundle = mine_traces(loaded, config=cfg)
+    except (ValueError, PermissionError) as exc:
+        console.print(Panel(str(exc), title="Mining refused", border_style="red"))
+        raise typer.Exit(code=2) from exc
+
+    manifest = save_mined_artifacts(bundle, out_dir)
+    _print_mined_summary(bundle)
+    console.print(
+        f"Artifacts written to [bold]{manifest}[/bold] (status: [yellow]draft[/yellow] — "
+        "review and approve with [bold]mimichost review-mined --approve[/bold])."
+    )
+
+
+@app.command("review-mined")
+def review_mined(
+    path: Path = typer.Option(..., "--path", exists=True, help="Mined bundle directory, manifest.json, or workflow JSON."),
+    template_id: str | None = typer.Option(None, "--template", help="Apply decision to one workflow template id."),
+    approve: bool = typer.Option(False, "--approve", help="Mark artifact(s) as approved for execution."),
+    reject: bool = typer.Option(False, "--reject", help="Mark artifact(s) as rejected."),
+    reviewer: str | None = typer.Option(None, "--reviewer", help="Reviewer name/id recorded in approval metadata."),
+    note: str = typer.Option("", "--note", help="Review note."),
+) -> None:
+    """Inspect, approve, or reject mined workflow and UI target map artifacts."""
+    if approve and reject:
+        raise typer.BadParameter("specify at most one of --approve or --reject")
+
+    if approve or reject:
+        status: ApprovalStatus = "approved" if approve else "rejected"
+        reviewed_at = datetime.now(timezone.utc).isoformat()
+        try:
+            updated = update_artifact_approval(
+                path,
+                status=status,
+                reviewer=reviewer,
+                reviewed_at=reviewed_at,
+                notes=note,
+                template_id=template_id,
+            )
+        except ArtifactValidationError as exc:
+            console.print(Panel(str(exc), title="Validation failed", border_style="red"))
+            raise typer.Exit(code=2) from exc
+        if isinstance(updated, MinedWorkflowArtifact):
+            console.print(
+                f"Workflow [bold]{updated.template.template_id}[/bold] marked "
+                f"[bold]{updated.approval.status}[/bold]."
+            )
+            return
+        _print_mined_summary(updated)
+        return
+
+    if path.is_file() and path.name != "manifest.json":
+        try:
+            wf = load_workflow_artifact(path)
+        except ArtifactValidationError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        table = Table(title=f"Workflow artifact — {wf.template.template_id}")
+        table.add_column("metric")
+        table.add_column("value", justify="right")
+        table.add_row("name", wf.template.name)
+        table.add_row("nodes", str(len(wf.template.nodes)))
+        table.add_row("loops", ", ".join(wf.detected_loops) or "none")
+        table.add_row("support", str(wf.support))
+        table.add_row("confidence", f"{wf.confidence:.2f}")
+        table.add_row("status", wf.approval.status)
+        table.add_row("reviewer", wf.approval.reviewer or "—")
+        console.print(table)
+        return
+
+    try:
+        bundle = load_mined_bundle(path)
+    except ArtifactValidationError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+    _print_mined_summary(bundle)
+
+
+@app.command("run-mined")
+def run_mined(
+    artifacts: Path = typer.Option(..., "--artifacts", exists=True, help="Approved mined bundle dir, manifest, or workflow JSON."),
+    ui_map: Path | None = typer.Option(None, "--ui-map", exists=True, help="Optional explicit UI map JSON."),
+    template_id: str | None = typer.Option(None, "--template", help="Restrict execution to one template id."),
+    persona_id: str | None = typer.Option(None, "--persona", help="Persona id from the cohort."),
+    seed: int = typer.Option(20260101, "--seed", help="Cohort seed."),
+    run_seed: int | None = typer.Option(None, "--run-seed", help="Overrides the persona-derived RNG seed."),
+    day: str | None = typer.Option(None, "--day", help="YYYY-MM-DD (defaults to next workday)."),
+    hours: float = typer.Option(0.5, "--hours", "-h", help="Session length in hours."),
+    out: Path = typer.Option(Path("runs/mined_plan.json"), "--out", "-o", help="Where to write the plan."),
+    speed: float = typer.Option(0.0, "--speed", help="Replay speed after simulation (0 = do not replay)."),
+    include_distractions: bool = typer.Option(False, "--distractions", help="Include built-in distraction tasks."),
+    live: bool = typer.Option(False, "--live", help="Replay against the Windows agent (requires --arm)."),
+    arm: bool = typer.Option(False, "--arm", help="Confirm you are on an authorised lab host."),
+    allow: list[str] = typer.Option([], "--allow", help="Executable allow-list entry (repeatable)."),
+    port: int = typer.Option(8787, "--port", help="Agent TCP port."),
+    token: str | None = typer.Option(None, "--token", help="Agent handshake token."),
+) -> None:
+    """Simulate and optionally replay approved mined workflows + UI target maps."""
+    if live and not arm:
+        console.print(
+            Panel(
+                "Refusing to drive a live host without [bold]--arm[/bold]. "
+                "This software sends real mouse and keyboard input; use it only on "
+                "systems you own or are explicitly authorised to test.",
+                title="Safety interlock",
+                border_style="red",
+            )
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        catalog = load_mined_catalog(
+            artifacts,
+            ui_map_path=ui_map,
+            template_id=template_id,
+            merge_default_ui_map=True,
+        )
+    except (ApprovalRequiredError, ArtifactValidationError) as exc:
+        console.print(Panel(str(exc), title="Approval gate", border_style="red"))
+        raise typer.Exit(code=2) from exc
+
+    p = _load_persona(persona_id, seed)
+    d = date.fromisoformat(day) if day else _next_workday(p)
+    cfg = SimulationConfig(include_distractions=include_distractions)
+    runner = SimulationRunner(
+        p,
+        seed=run_seed,
+        config=cfg,
+        templates=catalog.templates,
+        ui_map=catalog.ui_map,
+    )
+    plan = runner.run(day=d, duration_s=hours * 3600.0)
+    save_plan(plan, out)
+
+    console.print(
+        f"Simulated {len(plan.workflow_ids)} approved mined workflow run(s) "
+        f"({len(plan.inputs):,} input events, {plan.duration_s / 60:.1f} min) → [bold]{out}[/bold]"
+    )
+
+    if speed <= 0:
+        return
+    policy = SafetyPolicy(
+        allowed_executables=frozenset(a.lower() for a in allow),
+        allow_launch=bool(allow) and arm,
+        max_duration_s=hours * 3600.0 + 60,
+    )
+    backend = AgentBackend(port=port, token=token) if live and arm else DryRunBackend()
+    trace = out.with_suffix(".trace.jsonl")
+    with RecordingBackend(backend, trace) as recording:
+        stats = replay_plan(plan, recording, persona=p, speed=speed, policy=policy)
+    console.print(
+        f"replayed {stats.commands:,} commands in {stats.wall_seconds:.1f}s "
+        f"({stats.moves:,} moves, {stats.keys:,} keys) → {trace}"
+    )
 
 
 @app.command()
