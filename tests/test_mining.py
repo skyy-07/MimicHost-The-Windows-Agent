@@ -271,9 +271,9 @@ class TestApprovalGateAndReplay:
         save_mined_artifacts(bundle, out_dir)
 
         # Unapproved bundle cannot be loaded.
-        with pytest.raises(ApprovalRequiredError, match="unapproved"):
+        with pytest.raises(ApprovalRequiredError, match="not approved"):
             load_approved_templates(out_dir)
-        with pytest.raises(ApprovalRequiredError, match="unapproved"):
+        with pytest.raises(ApprovalRequiredError, match="not approved"):
             load_mined_catalog(out_dir)
 
         # Rejected workflow also refused.
