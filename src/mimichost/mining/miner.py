@@ -18,6 +18,7 @@ Pipeline stages (all strictly deterministic given input traces + config):
 from __future__ import annotations
 
 import hashlib
+import itertools
 import statistics
 from collections import Counter, defaultdict
 from collections.abc import Iterable, Sequence
@@ -405,7 +406,7 @@ def _action_for_event(
         return ActionSpec(kind=ActionKind.WAIT, label=f"wait {seconds}s", params={"seconds": seconds})
     if ev.kind is TraceEventKind.READ:
         seconds = max(1.0, ev.duration_ms / 1000.0)
-        tokens = max(20, int(round(seconds * 3.5)))
+        tokens = max(20, round(seconds * 3.5))
         return ActionSpec(kind=ActionKind.READ, label="read", params={"tokens": tokens})
     return None
 
@@ -631,9 +632,7 @@ def _detect_loops(
     def dfs(u: str) -> None:
         state[u] = 1
         for v in sorted(edges.get(u, ())):
-            if v == u:
-                loops.add(f"{u}->{v}")
-            elif state.get(v, 0) == 1:
+            if v == u or state.get(v, 0) == 1:
                 loops.add(f"{u}->{v}")
             elif state.get(v, 0) == 0:
                 dfs(v)
@@ -712,7 +711,7 @@ def _build_workflow_artifact(
         if not filtered:
             continue
         entry_counts[filtered[0]] += 1
-        for src, dst in zip(filtered, filtered[1:], strict=False):
+        for src, dst in itertools.pairwise(filtered):
             edge_counts[src][dst] += 1
 
     pruned_edges: dict[str, dict[str, float]] = {}
