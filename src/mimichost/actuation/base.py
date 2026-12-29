@@ -26,10 +26,13 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
 from mimichost.actuation.protocol import PROTOCOL_VERSION, AgentError, Reply, Request
-from mimichost.models import InputEvent, InputKind, Persona, RunPlan
+from mimichost.models import AppKind, InputEvent, InputKind, Persona, RunPlan
+
+if TYPE_CHECKING:
+    from mimichost.mining.trace import SessionTrace, SessionTraceEvent
 
 __all__ = [
     "ActuationBackend",
@@ -391,27 +394,359 @@ class DryRunBackend(ActuationBackend):
 
 
 class RecordingBackend(ActuationBackend):
-    """Transparent wrapper that appends every command to a JSONL file."""
+    """Transparent wrapper that appends every command to a JSONL file.
 
-    def __init__(self, inner: ActuationBackend, path: str | Path) -> None:
+    When ``session_trace`` (or ``record_session=True``) is supplied, it also
+    captures a structured :class:`~mimichost.mining.SessionTrace` enriched with
+    timings, active window titles, UIA element identities, and perception
+    observations while preserving the legacy ``{"op": op, **args}`` JSONL log.
+    """
+
+    def __init__(
+        self,
+        inner: ActuationBackend,
+        path: str | Path,
+        *,
+        session_trace: str | Path | None = None,
+        record_session: bool = False,
+        session_id: str | None = None,
+        authorised: bool = False,
+        persona_id: str | None = None,
+        desktop: tuple[int, int] = (1920, 1080),
+        clock_fn: Callable[[], float] | None = None,
+    ) -> None:
         super().__init__()
         self.inner = inner
         self.path = Path(path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._fh = self.path.open("a", encoding="utf-8")
 
+        self.session_trace_path: Path | None = Path(session_trace) if session_trace is not None else None
+        self._record_session = bool(record_session or self.session_trace_path is not None)
+        self._session_id = session_id or self.path.stem
+        self._authorised = authorised
+        self._persona_id = persona_id
+        self._desktop = desktop
+        self._clock_fn = clock_fn
+        self._trace_origin = time.monotonic()
+        self._session_events: list[SessionTraceEvent] = []
+        self._current_app: AppKind | None = None
+        self._current_window: str | None = None
+        self._mouse_down_at: dict[str, tuple[float, float | None, float | None]] = {}
+
+    def _trace_ms(self) -> float:
+        if self._clock_fn is not None:
+            return max(0.0, float(self._clock_fn()))
+        return max(0.0, (time.monotonic() - self._trace_origin) * 1000.0)
+
+    def record_event(self, event: SessionTraceEvent) -> None:
+        """Append an explicit structured session trace event."""
+        if not self._record_session:
+            return
+        self._session_events.append(event)
+
+    def record_perception(self, grounded: Any, spec: Any | None = None) -> None:
+        """Record a grounded UIA/OCR/vision target observation on the trace."""
+        if not self._record_session:
+            return
+        from mimichost.mining.trace import trace_event_from_grounded_target
+
+        ev = trace_event_from_grounded_target(
+            grounded,
+            spec,
+            t_ms=self._trace_ms(),
+            app=self._current_app,
+            window_title=self._current_window,
+        )
+        self._session_events.append(ev)
+
+    def build_session_trace(self) -> SessionTrace:
+        """Build the captured :class:`SessionTrace` from recorded events."""
+        from mimichost.mining.trace import SessionTrace
+
+        return SessionTrace(
+            session_id=self._session_id,
+            authorised=self._authorised,
+            persona_id=self._persona_id,
+            source="recording_backend",
+            desktop=self._desktop,
+            events=tuple(self._session_events),
+        )
+
     def execute(self, op: str, **args: Any) -> dict[str, Any]:
         self._fh.write(json.dumps({"op": op, **args}, default=str) + "\n")
         self._fh.flush()
         self.stats.commands += 1
         before_errors = len(self.inner.stats.errors)
+        t_ms = self._trace_ms() if self._record_session else 0.0
         try:
-            return self.inner.execute(op, **args)
+            response = self.inner.execute(op, **args)
         finally:
             if len(self.inner.stats.errors) > before_errors:
                 self.stats.errors.extend(self.inner.stats.errors[before_errors:])
+        if self._record_session:
+            self._capture_session_event(op, args, response, t_ms)
+        return response
+
+    def _capture_session_event(
+        self,
+        op: str,
+        args: dict[str, Any],
+        response: dict[str, Any],
+        t_ms: float,
+    ) -> None:
+        from mimichost.mining.trace import (
+            SessionTraceEvent,
+            TargetIdentity,
+            TraceEventKind,
+            infer_app_kind,
+        )
+
+        if op == "launch":
+            exe = str(args.get("executable", ""))
+            app = infer_app_kind(executable=exe)
+            if app is not None:
+                self._current_app = app
+            self._session_events.append(
+                SessionTraceEvent(
+                    t_ms=t_ms,
+                    kind=TraceEventKind.APP_LAUNCH,
+                    app=self._current_app,
+                    executable=exe or None,
+                    window_title=self._current_window,
+                )
+            )
+            return
+
+        if op == "focus":
+            match = str(args.get("match", ""))
+            app = infer_app_kind(process=match, window_title=match)
+            if app is not None:
+                self._current_app = app
+            if match:
+                self._current_window = match
+            self._session_events.append(
+                SessionTraceEvent(
+                    t_ms=t_ms,
+                    kind=TraceEventKind.APP_SWITCH,
+                    app=self._current_app,
+                    window_title=self._current_window,
+                )
+            )
+            return
+
+        if op == "active_window":
+            win = response.get("window")
+            if isinstance(win, dict):
+                proc = str(win.get("process", "") or "")
+                title = str(win.get("title", "") or "")
+                app = infer_app_kind(process=proc, window_title=title)
+                changed = bool(title and title != self._current_window) or (
+                    app is not None and app is not self._current_app
+                )
+                if app is not None:
+                    self._current_app = app
+                if title:
+                    self._current_window = title
+                if changed:
+                    self._session_events.append(
+                        SessionTraceEvent(
+                            t_ms=t_ms,
+                            kind=TraceEventKind.WINDOW_CHANGE,
+                            app=self._current_app,
+                            executable=proc or None,
+                            window_title=self._current_window,
+                        )
+                    )
+            return
+
+        if op == "button":
+            btn = str(args.get("button", "left"))
+            if btn not in ("left", "right", "middle"):
+                btn = "left"
+            raw_x = args.get("x")
+            raw_y = args.get("y")
+            nx = max(0.0, min(1.0, float(raw_x))) if isinstance(raw_x, (int, float)) else None
+            ny = max(0.0, min(1.0, float(raw_y))) if isinstance(raw_y, (int, float)) else None
+            if bool(args.get("down", False)):
+                self._mouse_down_at[btn] = (t_ms, nx, ny)
+            else:
+                down_t, down_x, down_y = self._mouse_down_at.pop(btn, (t_ms, nx, ny))
+                self._session_events.append(
+                    SessionTraceEvent(
+                        t_ms=down_t,
+                        duration_ms=max(0.0, t_ms - down_t),
+                        kind=TraceEventKind.CLICK,
+                        app=self._current_app,
+                        window_title=self._current_window,
+                        x=nx if nx is not None else down_x,
+                        y=ny if ny is not None else down_y,
+                        button=btn,  # type: ignore[arg-type]
+                    )
+                )
+            return
+
+        if op == "wheel":
+            delta = int(args.get("delta", 0))
+            self._session_events.append(
+                SessionTraceEvent(
+                    t_ms=t_ms,
+                    kind=TraceEventKind.SCROLL,
+                    app=self._current_app,
+                    window_title=self._current_window,
+                    wheel_delta=delta,
+                )
+            )
+            return
+
+        if op == "key" and bool(args.get("down", False)):
+            key_name = str(args.get("key", ""))
+            if key_name:
+                self._session_events.append(
+                    SessionTraceEvent(
+                        t_ms=t_ms,
+                        kind=TraceEventKind.PRESS_KEY,
+                        app=self._current_app,
+                        window_title=self._current_window,
+                        key=key_name,
+                    )
+                )
+            return
+
+        if op == "text":
+            value = str(args.get("text", ""))
+            if value:
+                self._session_events.append(
+                    SessionTraceEvent(
+                        t_ms=t_ms,
+                        kind=TraceEventKind.TYPE_TEXT,
+                        app=self._current_app,
+                        window_title=self._current_window,
+                        text=value,
+                    )
+                )
+            return
+
+        if op == "sleep":
+            secs = float(args.get("seconds", 0.0) or 0.0)
+            self._session_events.append(
+                SessionTraceEvent(
+                    t_ms=t_ms,
+                    duration_ms=max(0.0, secs * 1000.0),
+                    kind=TraceEventKind.WAIT,
+                    app=self._current_app,
+                    window_title=self._current_window,
+                )
+            )
+            return
+
+        if op == "ui_find":
+            elements = response.get("elements")
+            if isinstance(elements, list):
+                for raw_elem in elements:
+                    if not isinstance(raw_elem, dict):
+                        continue
+                    if not raw_elem.get("enabled", True) or raw_elem.get("offscreen", False):
+                        continue
+                    target = self._target_from_uia(raw_elem)
+                    cx = target.bbox[0] if target.bbox is not None else None
+                    cy = target.bbox[1] if target.bbox is not None else None
+                    self._session_events.append(
+                        SessionTraceEvent(
+                            t_ms=t_ms,
+                            kind=TraceEventKind.TARGET_OBSERVED,
+                            app=self._current_app,
+                            window_title=self._current_window,
+                            x=cx,
+                            y=cy,
+                            target=target,
+                        )
+                    )
+                    break
+            return
+
+        if op == "ui_invoke":
+            target = TargetIdentity(
+                source="uia",
+                name=str(args["name"]) if args.get("name") else None,
+                automation_id=str(args["automation_id"]) if args.get("automation_id") else None,
+                control_type=str(args["control_type"]) if args.get("control_type") else None,
+            )
+            self._session_events.append(
+                SessionTraceEvent(
+                    t_ms=t_ms,
+                    kind=TraceEventKind.CLICK,
+                    app=self._current_app,
+                    window_title=self._current_window,
+                    button="left",
+                    target=target,
+                )
+            )
+            return
+
+        if op == "ui_set_text":
+            target = TargetIdentity(
+                source="uia",
+                name=str(args["name"]) if args.get("name") else None,
+                automation_id=str(args["automation_id"]) if args.get("automation_id") else None,
+                control_type=str(args["control_type"]) if args.get("control_type") else None,
+            )
+            self._session_events.append(
+                SessionTraceEvent(
+                    t_ms=t_ms,
+                    kind=TraceEventKind.TARGET_OBSERVED,
+                    app=self._current_app,
+                    window_title=self._current_window,
+                    target=target,
+                )
+            )
+            value = str(args.get("text", ""))
+            if value:
+                self._session_events.append(
+                    SessionTraceEvent(
+                        t_ms=t_ms,
+                        kind=TraceEventKind.TYPE_TEXT,
+                        app=self._current_app,
+                        window_title=self._current_window,
+                        text=value,
+                        target=target,
+                    )
+                )
+
+    def _target_from_uia(self, elem: dict[str, Any]) -> Any:
+        from mimichost.mining.trace import TargetIdentity
+
+        dw, dh = max(1.0, float(self._desktop[0])), max(1.0, float(self._desktop[1]))
+        bbox: tuple[float, float, float, float] | None = None
+        if "width" in elem and "height" in elem:
+            left = float(elem.get("left", 0.0))
+            top = float(elem.get("top", 0.0))
+            width = max(1.0, float(elem.get("width", 24.0)))
+            height = max(1.0, float(elem.get("height", 24.0)))
+            cx = max(0.0, min(1.0, (left + width / 2.0) / dw))
+            cy = max(0.0, min(1.0, (top + height / 2.0) / dh))
+            wn = max(0.002, min(1.0, width / dw))
+            hn = max(0.002, min(1.0, height / dh))
+            bbox = (cx, cy, wn, hn)
+        name = elem.get("name")
+        auto_id = elem.get("automationId") or elem.get("automation_id")
+        ctype = elem.get("controlType") or elem.get("control_type")
+        return TargetIdentity(
+            source="uia",
+            name=str(name) if name is not None else None,
+            automation_id=str(auto_id) if auto_id else None,
+            control_type=str(ctype) if ctype else None,
+            label=str(name) if name else None,
+            bbox=bbox,
+            confidence=1.0,
+            matched_text=str(name) if name else "",
+        )
 
     def close(self) -> None:
+        if self.session_trace_path is not None:
+            from mimichost.mining.trace import save_session_trace
+
+            save_session_trace(self.build_session_trace(), self.session_trace_path)
         self._fh.close()
         self.inner.close()
 

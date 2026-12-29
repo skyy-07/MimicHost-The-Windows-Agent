@@ -34,6 +34,7 @@ session from a real knowledge worker by looking at cadence alone.**
 | Layer | Question it answers |
 | --- | --- |
 | **Persona** | Who is working, when do they start, how tired are they, how fast do they type? |
+| **Mining** | What task graphs, loops and UI regions recur in authorised session traces? |
 | **Planner** | What task is next, how long does it run, when does attention wander? |
 | **Kinematics** | How does the hand actually move to that button or key? |
 | **Actuation** | How does the timeline become real input on a Windows desktop? |
@@ -146,11 +147,60 @@ GET  /api/runs
 | `mimichost fit-persona` | Fit a consented, privacy-preserving persona profile from telemetry. |
 | `mimichost simulate` | Simulate a session (from `--persona` or `--profile`); optionally replay at `--speed`. |
 | `mimichost run-job` | Execute a closed-loop office workflow over CSV/Excel/ticket/email jobs (dry-run by default, `--live --arm` on Windows). |
+| `mimichost mine` | Mine workflow DAG templates and UI target maps from authorised session traces into reviewable JSON (`draft` by default). |
+| `mimichost review-mined` | Inspect, approve, or reject mined workflow and UI target map artifacts. |
+| `mimichost run-mined` | Simulate (and optionally replay) explicitly approved mined workflows and UI target maps. |
 | `mimichost score` | Compare a plan against a reference plan or synthetic baseline. |
 | `mimichost ingest` | Normalise EVTX / CSV / JSONL into DuckDB. |
 | `mimichost export-telemetry` | Project a plan onto Sysmon-shaped events. |
 | `mimichost demo` | Full persona -> simulation -> score demonstration. |
 | `mimichost serve` | Dashboard and JSON API. |
+
+## Workflow mining
+
+MimicHost can extract recurring multi-app workflows, loops, and normalised UI
+regions from authorised session traces into reviewable JSON data artifacts
+(never generated Python code):
+
+```bash
+# 1. Mine an authorised trace into draft JSON artifacts
+mimichost mine --trace tests/fixtures/invoice_session.json --out-dir runs/mined
+
+# 2. Inspect, then explicitly approve (or --reject)
+mimichost review-mined --path runs/mined
+mimichost review-mined --path runs/mined --approve --reviewer alice --note "verified DAG"
+
+# 3. Simulate (and optionally replay) the approved artifacts
+mimichost run-mined --artifacts runs/mined --hours 0.5 --out runs/mined_plan.json
+```
+
+Output layout:
+
+```text
+runs/mined/
+  manifest.json             bundle metadata, config, stats, and approval record
+  ui_map.json               normalised UI regions with UIA/OCR/vision labels & support
+  workflows/<id>.json       mined WorkflowTemplate DAG, loops, confidence & approval
+```
+
+Extraction is deterministic for a given trace and `MiningConfig`, rejects
+unauthorised traces by default (`authorised: true` required), and filters
+one-off noise via `--min-support`, `--min-node-support`, `--min-edge-support`,
+and `--min-region-support`. Every artifact starts as `draft` and
+`run-mined` / `load_mined_catalog()` refuse to load or execute unapproved,
+rejected, or structurally invalid templates. Live replay still requires
+`--live --arm` and explicit `--allow` entries.
+
+`RecordingBackend` can emit compatible session traces alongside its existing
+JSONL command log by passing `session_trace=<path>` (and optionally wiring
+`GroundingResolver(on_resolved=recording.record_perception)`).
+
+> [!WARNING]
+> `RecordingBackend` session traces contain raw typed text, window titles, and
+> UIA/OCR labels by default (unless `--redact-text` is used when mining, which
+> only redacts typed text in mined workflow templates). Store and handle session
+> traces under the same authorisation and privacy rules as screenshots — see
+> [docs/RESPONSIBLE_USE.md](docs/RESPONSIBLE_USE.md).
 
 ## Scoring
 
@@ -194,7 +244,8 @@ but individually detectable, `≥ 55` suspicious, below that detectable.
 src/mimichost/
   models.py            pydantic models: Persona, RunPlan, InputEvent, ScoreReport
   persona/             circadian intensity, fatigue, persona/cohort generation
-  planner/             UI region map, workflow DAGs, softmax task policy
+  mining/              authorised session traces, deterministic DAG/UI miner, approval gate
+  planner/             UI region map, workflow DAGs, softmax task policy, approved mined loader
   kinematics/          minimum-jerk, WindMouse, tremor, Fitts pointer, QWERTY typing
   runner.py            single-clock integration of every subsystem
   actuation/           protocol, replay, safety policy, dry-run/agent/recording backends
@@ -205,7 +256,7 @@ src/mimichost/
   cli.py               Typer entry point
 agent/MimicHost.Agent/ .NET 8 Windows actuation agent (SendInput / Interception)
 examples/office/       sample invoice workflow and CSV job batch
-tests/                 160+ tests across kinematics, planner, metrics, actuation, perception, office, API
+tests/                 tests across kinematics, mining, planner, metrics, actuation, perception, office, API
 docs/                  architecture, actuation, responsible use, workflow authoring
 ```
 
@@ -223,7 +274,9 @@ docs/                  architecture, actuation, responsible use, workflow author
    documented Windows behaviour. No process injection, no security-product
    tampering, no credential access, no malware capability.
 5. **Default deny.** Process launch is off unless both the Python safety policy
-   and the agent policy allow a named executable; live replay requires `--arm`.
+   and the agent policy allow a named executable; live replay requires `--arm`;
+   workflow mining rejects unauthorised traces and loaders refuse unapproved or
+   invalid mined templates.
 
 ## Limitations
 

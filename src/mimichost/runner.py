@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import random
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
@@ -35,6 +36,7 @@ from mimichost.models import (
     RunPlan,
     Seeded,
     TimelineEvent,
+    WorkflowTemplate,
 )
 from mimichost.persona.circadian import CircadianEngine, DayWindow
 from mimichost.persona.profile import PersonaProfile, load_profile
@@ -72,6 +74,8 @@ class SimulationRunner:
         *,
         seed: int | None = None,
         config: SimulationConfig | None = None,
+        templates: Sequence[WorkflowTemplate] | None = None,
+        ui_map: Mapping[AppKind, Mapping[str, Region]] | None = None,
     ) -> None:
         self.profile: PersonaProfile | None = None
         if isinstance(persona, PersonaProfile):
@@ -88,7 +92,13 @@ class SimulationRunner:
         self.config = config or SimulationConfig()
         self.seeded = Seeded(self.seed)
         self.circadian = CircadianEngine(self.persona)
-        self.scheduler = SessionScheduler(self.persona, self.seeded.stream("policy"), self.circadian)
+        self._ui_map: Mapping[AppKind, Mapping[str, Region]] = ui_map if ui_map is not None else UI_MAP
+        self.scheduler = SessionScheduler(
+            self.persona,
+            self.seeded.stream("policy"),
+            self.circadian,
+            templates=templates,
+        )
         self.keyboard = KeyboardModel(self.persona, self.seeded.stream("typing"))
         self.pointer = PointerModel(
             self.persona,
@@ -311,7 +321,7 @@ class SimulationRunner:
 
     def _region(self, name: str | None, app: AppKind | None) -> Region:
         app = app or self._current_app or AppKind.BROWSER
-        mapping = UI_MAP.get(app) or UI_MAP[AppKind.BROWSER]
+        mapping = self._ui_map.get(app) or UI_MAP.get(app) or UI_MAP[AppKind.BROWSER]
         if name and name in mapping:
             return mapping[name]
         return mapping.get("page_body") or next(iter(mapping.values()))

@@ -23,6 +23,7 @@ current workflow with a short distractor task.
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta
 
@@ -60,11 +61,18 @@ class SessionScheduler:
         persona: Persona,
         rng: object,
         circadian: CircadianEngine | None = None,
+        *,
+        templates: Sequence[WorkflowTemplate] | None = None,
     ) -> None:
         self.persona = persona
         self.rng = rng
         self.circadian = circadian or CircadianEngine(persona)
-        self._templates = templates_for_role(persona.role)
+        if templates is not None:
+            self._templates = list(templates)
+            self._template_map = {t.template_id: t for t in self._templates}
+        else:
+            self._templates = templates_for_role(persona.role)
+            self._template_map = dict(WORKFLOWS)
 
     # -- day plumbing ------------------------------------------------------
     def window_for(self, day: date) -> DayWindow | None:
@@ -109,8 +117,8 @@ class SessionScheduler:
         for tid, w in zip(ids, weights, strict=True):
             pick -= w
             if pick <= 0:
-                return WORKFLOWS[tid]
-        return WORKFLOWS[ids[-1]]
+                return self._template_map[tid]
+        return self._template_map[ids[-1]]
 
     # -- interruptions -----------------------------------------------------
     def next_distraction_at(self, now: datetime, fatigue: float) -> datetime:

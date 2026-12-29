@@ -283,10 +283,17 @@ class GroundingResolver:
         ocr_engine: OcrEngine | None = None,
         vision_client: VisionEndpointClient | None = None,
         default_screen: dict[str, int] | None = None,
+        on_resolved: Callable[[GroundedTarget, TargetSpec], None] | None = None,
     ) -> None:
         self.ocr_engine = ocr_engine
         self.vision_client = vision_client
         self.default_screen = dict(default_screen or DEFAULT_SCREEN)
+        self.on_resolved = on_resolved
+
+    def _emit_resolved(self, grounded: GroundedTarget, target: TargetSpec) -> GroundedTarget:
+        if self.on_resolved is not None:
+            self.on_resolved(grounded, target)
+        return grounded
 
     def resolve(
         self,
@@ -307,7 +314,7 @@ class GroundingResolver:
             except Exception:
                 uia_hit = None
             if uia_hit is not None:
-                return uia_hit
+                return self._emit_resolved(uia_hit, target)
 
         # 2. Fall back to screenshot capture for OCR and/or vision grounding.
         if self.ocr_engine is None and self.vision_client is None:
@@ -360,16 +367,19 @@ class GroundingResolver:
                 )
                 norm = ActuationBackend.normalised_element_center(elem, desktop_screen)
                 width_px, height_px = _element_dimensions(elem)
-                return GroundedTarget(
-                    source="ocr",
-                    element=elem,
-                    screen=desktop_screen,
-                    normalised_center=norm,
-                    width_px=width_px,
-                    height_px=height_px,
-                    confidence=match.confidence,
-                    match_score=match.score,
-                    matched_text=match.text,
+                return self._emit_resolved(
+                    GroundedTarget(
+                        source="ocr",
+                        element=elem,
+                        screen=desktop_screen,
+                        normalised_center=norm,
+                        width_px=width_px,
+                        height_px=height_px,
+                        confidence=match.confidence,
+                        match_score=match.score,
+                        matched_text=match.text,
+                    ),
+                    target,
                 )
 
         # 4. Try configurable vision model endpoint for descriptions or missed labels.
@@ -395,16 +405,19 @@ class GroundingResolver:
                 )
                 norm = ActuationBackend.normalised_element_center(elem, desktop_screen)
                 width_px, height_px = _element_dimensions(elem)
-                return GroundedTarget(
-                    source="vision",
-                    element=elem,
-                    screen=desktop_screen,
-                    normalised_center=norm,
-                    width_px=width_px,
-                    height_px=height_px,
-                    confidence=vision_match.confidence,
-                    match_score=vision_match.confidence,
-                    matched_text=vision_match.label,
+                return self._emit_resolved(
+                    GroundedTarget(
+                        source="vision",
+                        element=elem,
+                        screen=desktop_screen,
+                        normalised_center=norm,
+                        width_px=width_px,
+                        height_px=height_px,
+                        confidence=vision_match.confidence,
+                        match_score=vision_match.confidence,
+                        matched_text=vision_match.label,
+                    ),
+                    target,
                 )
 
         return None
