@@ -179,7 +179,7 @@ public static class ProcessLauncher
     [DllImport("kernel32.dll", SetLastError = true)]
     private static extern IntPtr OpenProcess(uint access, bool inheritHandle, int processId);
 
-    private static string? ResolveExecutable(string executable)
+    internal static string? ResolveExecutable(string executable)
     {
         if (Path.IsPathFullyQualified(executable))
         {

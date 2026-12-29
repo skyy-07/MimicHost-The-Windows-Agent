@@ -29,7 +29,10 @@ public sealed class AgentServer : IDisposable
     private readonly AgentPolicy _policy;
     private readonly IInputBackend _input;
     private readonly Version _version;
-    private readonly DateTime _started = DateTime.UtcNow;
+    private readonly TimeProvider _timeProvider;
+    private readonly DateTime _started;
+    private readonly TaskCompletionSource<IPEndPoint> _listening =
+        new(TaskCreationOptions.RunContinuationsAsynchronously);
     private readonly object _clientLock = new();
     private readonly object _dispatchLock = new();
     private ClientSession? _activeSession;
@@ -38,17 +41,51 @@ public sealed class AgentServer : IDisposable
     private volatile bool _abort;
 
     public AgentServer(string bind, int port, AgentPolicy policy, IInputBackend input, Version version)
+        : this(bind, port, policy, input, version, TimeProvider.System)
+    {
+    }
+
+    internal AgentServer(
+        string bind,
+        int port,
+        AgentPolicy policy,
+        IInputBackend input,
+        Version version,
+        TimeProvider timeProvider)
     {
         var address = IPAddress.Parse(bind);
         _listener = new TcpListener(address, port);
         _policy = policy;
         _input = input;
         _version = version;
+        _timeProvider = timeProvider;
+        _started = _timeProvider.GetUtcNow().UtcDateTime;
+    }
+
+    internal Action<long>? OnClientSessionDisposed { get; init; }
+
+    internal Task<IPEndPoint> WaitForListeningAsync(CancellationToken cancellationToken = default) =>
+        _listening.Task.WaitAsync(cancellationToken);
+
+    internal bool TryAcquireDispatchLockForTest()
+    {
+        if (!Monitor.TryEnter(_dispatchLock)) return false;
+        Monitor.Exit(_dispatchLock);
+        return true;
     }
 
     public void Run(CancellationToken cancellation)
     {
-        _listener.Start();
+        try
+        {
+            _listener.Start();
+            _listening.TrySetResult((IPEndPoint)_listener.LocalEndpoint);
+        }
+        catch (Exception ex)
+        {
+            _listening.TrySetException(ex);
+            throw;
+        }
         Log($"listening on {_listener.LocalEndpoint} backend={_input.Name}");
 
         using var cancellationRegistration = cancellation.Register(() =>
@@ -87,16 +124,23 @@ public sealed class AgentServer : IDisposable
                     _activeSession = session;
                     _activeTask = Task.Run(async () =>
                     {
-                        using (client)
+                        try
                         {
-                            try
+                            using (client)
                             {
-                                await HandleClientAsync(client, session);
+                                try
+                                {
+                                    await HandleClientAsync(client, session);
+                                }
+                                finally
+                                {
+                                    session.DisposeCancellation();
+                                }
                             }
-                            finally
-                            {
-                                session.DisposeCancellation();
-                            }
+                        }
+                        finally
+                        {
+                            OnClientSessionDisposed?.Invoke(generation);
                         }
                     });
                 }
@@ -210,7 +254,7 @@ public sealed class AgentServer : IDisposable
                         if (reply is null)
                         {
                             int ms = Math.Clamp(ArgInt(request, "ms"), 0, 60_000);
-                            await Task.Delay(ms, clientToken);
+                            await Task.Delay(TimeSpan.FromMilliseconds(ms), _timeProvider, clientToken);
                             reply = AgentReply.Success(request.Id);
                         }
                     }
@@ -270,7 +314,7 @@ public sealed class AgentServer : IDisposable
 
     private AgentReply? CheckSessionLimit(long requestId)
     {
-        if (DateTime.UtcNow - _started > _policy.MaxSession)
+        if (_timeProvider.GetUtcNow().UtcDateTime - _started > _policy.MaxSession)
         {
             _abort = true;
             return AgentReply.Failure(requestId, "session limit reached; stopping");
@@ -291,7 +335,7 @@ public sealed class AgentServer : IDisposable
         switch (request.Op)
         {
             case "ping":
-                return AgentReply.Success(request.Id, new() { ["pong"] = DateTime.UtcNow.ToString("O") });
+                return AgentReply.Success(request.Id, new() { ["pong"] = _timeProvider.GetUtcNow().UtcDateTime.ToString("O") });
 
             case "capabilities":
                 return AgentReply.Success(request.Id, Info());
@@ -515,7 +559,7 @@ public sealed class AgentServer : IDisposable
             "sleep", "abort",
         },
         ["launch_enabled"] = _policy.AllowLaunch,
-        ["uptime_s"] = (DateTime.UtcNow - _started).TotalSeconds,
+        ["uptime_s"] = (_timeProvider.GetUtcNow().UtcDateTime - _started).TotalSeconds,
     };
 
     private static (int X, int Y) NormalisedPoint(Dictionary<string, JsonElement> args)
