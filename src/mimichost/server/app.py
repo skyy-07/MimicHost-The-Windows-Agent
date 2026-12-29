@@ -9,7 +9,7 @@ from datetime import date
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -78,7 +78,7 @@ class ScoreRequest(BaseModel):
     run_id: str
     baseline_run_id: str | None = None
     baseline_seed: int = 777
-    baseline_hours: float = 2.0
+    baseline_hours: float = Field(default=2.0, gt=0.02, le=10.0)
 
 
 # --------------------------------------------------------------------------- #
@@ -216,7 +216,13 @@ def personas(seed: int = 20260101, count: int = 6) -> dict[str, Any]:
 @app.post("/api/simulate")
 def simulate(req: SimulateRequest) -> dict[str, Any]:
     p = _get_persona(req.persona_id, req.seed)
-    day = date.fromisoformat(req.day) if req.day else _next_workday(p)
+    if req.day:
+        try:
+            day = date.fromisoformat(req.day)
+        except ValueError as exc:
+            raise HTTPException(400, f"invalid day format {req.day!r}; expected YYYY-MM-DD") from exc
+    else:
+        day = _next_workday(p)
     cfg = SimulationConfig(include_distractions=req.include_distractions)
     plan = SimulationRunner(p, seed=req.run_seed, config=cfg).run(
         day=day, duration_s=req.hours * 3600.0
@@ -239,7 +245,9 @@ def score(req: ScoreRequest) -> dict[str, Any]:
             _RUNS.move_to_end(req.baseline_run_id)
     if cand is None:
         raise HTTPException(404, "unknown run; simulate first")
-    if req.baseline_run_id and ref is not None:
+    if req.baseline_run_id:
+        if ref is None:
+            raise HTTPException(404, "unknown baseline run; simulate first")
         source = req.baseline_run_id
     else:
         p = cand_persona if cand_persona is not None else _get_persona(cand.persona_id, 20260101)
@@ -256,7 +264,7 @@ def score(req: ScoreRequest) -> dict[str, Any]:
 
 
 @app.get("/api/demo")
-def demo(hours: float = 2.0, seed: int = 20260101) -> dict[str, Any]:
+def demo(hours: float = Query(default=2.0, gt=0.02, le=10.0), seed: int = 20260101) -> dict[str, Any]:
     """One call that builds a persona, simulates, scores and returns everything."""
     people = PersonaFactory(seed=seed).cohort(4)
     p = people[0]

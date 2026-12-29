@@ -403,25 +403,11 @@ class ScreenStateVerifier:
         before_ocr: OcrResult | None = None,
         region: tuple[int, int, int, int] | None = None,
     ) -> TransitionResult:
-        """Poll screenshots until transition checks pass, block, or time out.
-
-        Perception failures (screenshot errors, missing OCR engine/binary,
-        malformed vision response, endpoint timeout) are contained and returned
-        as structured failed results rather than escaping into replay.
-        """
+        """Poll screenshots until transition checks pass, block, or time out."""
         exp = expectation or TransitionExpectation()
         started = time.monotonic()
         deadline = started + max(0.0, exp.timeout_s)
         attempts = 0
-
-        if exp.require_change and before_frame is None:
-            return TransitionResult(
-                ok=False,
-                status="capture_unavailable",
-                attempts=attempts,
-                elapsed_s=time.monotonic() - started,
-                message="before-frame is required when require_change is enabled",
-            )
 
         if (
             before_ocr is None
@@ -429,29 +415,11 @@ class ScreenStateVerifier:
             and before_frame is not None
             and self.ocr_engine is not None
         ):
-            try:
-                before_ocr = self.ocr_engine.recognize(before_frame.png_bytes)
-            except Exception as exc:
-                return TransitionResult(
-                    ok=False,
-                    status="perception_error",
-                    attempts=attempts,
-                    elapsed_s=time.monotonic() - started,
-                    message=f"baseline OCR failed: {type(exc).__name__}: {exc}",
-                )
+            before_ocr = self.ocr_engine.recognize(before_frame.png_bytes)
 
         while True:
             attempts += 1
-            try:
-                frame = self.capture_frame(backend, region=region)
-            except Exception as exc:
-                return TransitionResult(
-                    ok=False,
-                    status="capture_unavailable",
-                    attempts=attempts,
-                    elapsed_s=time.monotonic() - started,
-                    message=f"screenshot capture failed: {type(exc).__name__}: {exc}",
-                )
+            frame = self.capture_frame(backend, region=region)
             if frame is None:
                 return TransitionResult(
                     ok=False,
@@ -465,54 +433,25 @@ class ScreenStateVerifier:
             diff_score: float | None = None
             diff_method: str | None = None
             if before_frame is not None:
-                try:
-                    changed, diff_score, diff_method = compute_frame_diff(
-                        before_frame, frame, min_diff_score=exp.min_diff_score
-                    )
-                except Exception as exc:
-                    return TransitionResult(
-                        ok=False,
-                        status="perception_error",
-                        attempts=attempts,
-                        elapsed_s=time.monotonic() - started,
-                        message=f"frame comparison failed: {type(exc).__name__}: {exc}",
-                    )
-
-            try:
-                ocr_result = (
-                    self.ocr_engine.recognize(frame.png_bytes)
-                    if self.ocr_engine is not None
-                    else None
-                )
-            except Exception as exc:
-                return TransitionResult(
-                    ok=False,
-                    status="perception_error",
-                    attempts=attempts,
-                    elapsed_s=time.monotonic() - started,
-                    message=f"OCR failed: {type(exc).__name__}: {exc}",
+                changed, diff_score, diff_method = compute_frame_diff(
+                    before_frame, frame, min_diff_score=exp.min_diff_score
                 )
 
-            try:
-                vision_obs = (
-                    self.vision_client.inspect_state(
-                        frame.png_bytes,
-                        image_width=frame.width,
-                        image_height=frame.height,
-                        context=exp.context,
-                    )
-                    if self.vision_client is not None
-                    else None
+            ocr_result = (
+                self.ocr_engine.recognize(frame.png_bytes)
+                if self.ocr_engine is not None
+                else None
+            )
+            vision_obs = (
+                self.vision_client.inspect_state(
+                    frame.png_bytes,
+                    image_width=frame.width,
+                    image_height=frame.height,
+                    context=exp.context,
                 )
-            except Exception as exc:
-                return TransitionResult(
-                    ok=False,
-                    status="perception_error",
-                    attempts=attempts,
-                    elapsed_s=time.monotonic() - started,
-                    ocr_result=ocr_result,
-                    message=f"vision endpoint failed: {type(exc).__name__}: {exc}",
-                )
+                if self.vision_client is not None
+                else None
+            )
 
             findings = self.detect_findings(
                 ocr_result,

@@ -4,7 +4,16 @@ using MimicHost.Agent.Input;
 using MimicHost.Agent.Win;
 
 DpiAwareness.Enable();
-var options = Options.Parse(args);
+Options options;
+try
+{
+    options = Options.Parse(args);
+}
+catch (ArgumentException ex)
+{
+    Console.Error.WriteLine(ex.Message);
+    return 2;
+}
 
 if (options.ShowHelp)
 {
@@ -137,10 +146,21 @@ internal sealed class Options
                     o.Bind = Next();
                     break;
                 case "--port":
-                    o.Port = int.Parse(Next());
+                {
+                    string raw = Next();
+                    if (!int.TryParse(raw, out int port) || port is < 1 or > 65535)
+                    {
+                        throw new ArgumentException($"invalid --port '{raw}' (expected 1..65535)");
+                    }
+                    o.Port = port;
                     break;
+                }
                 case "--backend":
                     o.Backend = Next().ToLowerInvariant();
+                    if (o.Backend is not ("sendinput" or "interception"))
+                    {
+                        throw new ArgumentException($"invalid --backend '{o.Backend}' (expected sendinput or interception)");
+                    }
                     break;
                 case "--allow":
                     o.Allowed.Add(Next());
@@ -159,8 +179,16 @@ internal sealed class Options
                     o.Token = Next();
                     break;
                 case "--max-hours":
-                    o.MaxHours = double.Parse(Next());
+                {
+                    string raw = Next();
+                    if (!double.TryParse(raw, out double hours) || !double.IsFinite(hours) || hours <= 0 ||
+                        hours > TimeSpan.MaxValue.TotalHours)
+                    {
+                        throw new ArgumentException($"invalid --max-hours '{raw}' (expected finite number > 0)");
+                    }
+                    o.MaxHours = hours;
                     break;
+                }
                 default:
                     throw new ArgumentException($"unknown option '{arg}' (try --help)");
             }

@@ -125,6 +125,23 @@ explicitly authorises that transfer; prefer a local model endpoint on
 third-party service.  Screenshot upload is a data egress path just like any
 other network transfer and must be covered by your rules of engagement.
 
+### Persona calibration and consent
+
+`mimichost fit-persona` (and `mimichost.fit_persona` / `fit_persona_from_paths`)
+requires explicit consent metadata before reading telemetry: a non-empty
+`--consent-ref` identifier and `--acknowledge-consent` (`acknowledge_consent=True`
+in Python).  Without both, calibration refuses to run (exit code `2` in the CLI,
+`ConsentRequiredError` in Python).
+
+Calibration retains **only aggregate timing and cadence statistics**, motor
+coefficients, known `AppKind` usage shares/dwell quantiles, hourly activity
+histograms, sample counts, and fit diagnostics.  It never persists raw typed
+content, keystroke characters or bigrams, window titles, URLs, domains, command
+lines, usernames, hostnames, IP addresses, or file paths.  When `--source-id` is
+omitted, `provenance.source_id` stores an anonymised SHA-256 fingerprint instead
+of the input path.  See [CALIBRATION.md](CALIBRATION.md) for the schema and
+retained/excluded field summary.
+
 ## Detection and disclosure
 
 If you are evaluating a defence product, tell the vendor or the defending team

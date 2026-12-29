@@ -21,8 +21,10 @@ import random
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
+from pathlib import Path
 
 from mimichost.kinematics import KeyboardModel, MouseEvent, PointerModel
+from mimichost.kinematics.pointer import Desktop
 from mimichost.models import (
     ActionKind,
     ActionSpec,
@@ -35,6 +37,7 @@ from mimichost.models import (
     TimelineEvent,
 )
 from mimichost.persona.circadian import CircadianEngine, DayWindow
+from mimichost.persona.profile import PersonaProfile, load_profile
 from mimichost.planner.catalog import UI_MAP, Region
 from mimichost.planner.content import ContentProvider
 from mimichost.planner.dag import DagWalker
@@ -65,21 +68,35 @@ class SimulationRunner:
 
     def __init__(
         self,
-        persona: Persona,
+        persona: Persona | PersonaProfile | str | Path,
         *,
         seed: int | None = None,
         config: SimulationConfig | None = None,
     ) -> None:
-        self.persona = persona
-        self.seed = seed if seed is not None else persona.seed
+        self.profile: PersonaProfile | None = None
+        if isinstance(persona, PersonaProfile):
+            self.profile = persona
+            resolved_persona = persona.to_persona()
+        elif isinstance(persona, (str, Path)):
+            loaded = load_profile(persona)
+            self.profile = loaded
+            resolved_persona = loaded.to_persona()
+        else:
+            resolved_persona = persona
+        self.persona = resolved_persona
+        self.seed = seed if seed is not None else self.persona.seed
         self.config = config or SimulationConfig()
         self.seeded = Seeded(self.seed)
-        self.circadian = CircadianEngine(persona)
-        self.scheduler = SessionScheduler(persona, self.seeded.stream("policy"), self.circadian)
-        self.keyboard = KeyboardModel(persona, self.seeded.stream("typing"))
-        self.pointer = PointerModel(persona, self.seeded.stream("pointer"))
+        self.circadian = CircadianEngine(self.persona)
+        self.scheduler = SessionScheduler(self.persona, self.seeded.stream("policy"), self.circadian)
+        self.keyboard = KeyboardModel(self.persona, self.seeded.stream("typing"))
+        self.pointer = PointerModel(
+            self.persona,
+            self.seeded.stream("pointer"),
+            desktop=Desktop(*self.config.desktop),
+        )
         self._content_rng = self.seeded.stream("content")
-        self.content = ContentProvider(persona, random.Random(self._content_rng.random()))
+        self.content = ContentProvider(self.persona, random.Random(self._content_rng.random()))
 
         self._elapsed_ms = 0.0
         self._origin = datetime.combine(date.today(), time(9, 0))
@@ -92,6 +109,17 @@ class SimulationRunner:
         self._state = PolicyState(now=self._origin)
         self._next_distraction: datetime | None = None
         self._deadline: datetime | None = None
+
+    @classmethod
+    def from_profile(
+        cls,
+        profile: PersonaProfile | str | Path,
+        *,
+        seed: int | None = None,
+        config: SimulationConfig | None = None,
+    ) -> SimulationRunner:
+        """Construct a runner directly from a calibrated :class:`PersonaProfile` or path."""
+        return cls(profile, seed=seed, config=config)
 
     # ------------------------------------------------------------------ #
     # clock
@@ -115,13 +143,23 @@ class SimulationRunner:
         duration_s: float | None = None,
     ) -> RunPlan:
         """Simulate until the working day ends, the deadline passes or caps hit."""
-        day = day or date.today()
+        tz = start.tzinfo if start is not None else None
+        start_naive = start.replace(tzinfo=None) if start is not None and tz is not None else start
+        day = day or (start_naive.date() if start_naive is not None else date.today())
         window = self.scheduler.window_for(day)
         if window is None:
             return self._empty_plan(day, start)
 
-        self._origin = max(start or window.start, window.start)
-        end_limit = window.end
+        self._elapsed_ms = 0.0
+        self._cursor = _Cursor(self.config.desktop[0] * 0.5, self.config.desktop[1] * 0.55)
+        self._current_app = None
+        self._open_apps.clear()
+        self._inputs.clear()
+        self._events.clear()
+        self._workflows_done.clear()
+        self._next_distraction = None
+        self._origin = max(start_naive or window.start, window.start)
+        end_limit = min(window.end, self._origin + timedelta(seconds=self.config.max_session_seconds))
         if duration_s is not None:
             end_limit = min(end_limit, self._origin + timedelta(seconds=duration_s))
         self._deadline = end_limit
@@ -146,11 +184,13 @@ class SimulationRunner:
                 self._idle()
 
         self._note("session_end", "Session ends", workflows=len(self._workflows_done))
+        started_at = self._origin.replace(tzinfo=tz) if tz is not None else self._origin
+        finished_at = self.now.replace(tzinfo=tz) if tz is not None else self.now
         return RunPlan(
             run_id=f"run-{uuid.uuid4().hex[:12]}",
             persona_id=self.persona.persona_id,
-            started_at=self._origin,
-            finished_at=self.now,
+            started_at=started_at,
+            finished_at=finished_at,
             inputs=tuple(self._inputs),
             events=tuple(self._events),
             workflow_ids=tuple(self._workflows_done),
@@ -304,8 +344,8 @@ class SimulationRunner:
     def _focus_or_launch(self, app: AppKind) -> None:
         if app is self._current_app:
             return
-        # Reuse an already-open window half the time instead of relaunching.
-        if self._current_app is not None and self._content_rng.random() < 0.55:
+        # Reuse an already-open window instead of relaunching.
+        if app in self._open_apps:
             self._focus(app)
         else:
             self._launch(app)
@@ -376,7 +416,8 @@ class SimulationRunner:
             notches=notches,
         )
         self._add_mouse(events)
-        self._elapsed_ms = max(self._elapsed_ms, events[-1].t_ms + 80.0)
+        if events:
+            self._elapsed_ms = max(self._elapsed_ms, events[-1].t_ms + 80.0)
         self._sync_state()
 
     def _read(self, action: ActionSpec) -> None:

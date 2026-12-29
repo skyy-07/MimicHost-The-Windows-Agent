@@ -40,6 +40,15 @@ public sealed class InterceptionBackend : IInputBackend
     private const ushort MouseWheelFlag = 0x400;
     private const ushort MouseMoveRelative = 0x000;
     private const ushort MouseMoveAbsolute = 0x001;
+    private const ushort MouseVirtualDesktop = 0x002;
+
+    private static readonly Dictionary<char, string> ShiftedChars = new()
+    {
+        ['!'] = "1", ['@'] = "2", ['#'] = "3", ['$'] = "4", ['%'] = "5", ['^'] = "6",
+        ['&'] = "7", ['*'] = "8", ['('] = "9", [')'] = "0", ['_'] = "-", ['+'] = "=",
+        ['{'] = "[", ['}'] = "]", ['|'] = "\\", [':'] = ";", ['"'] = "'", ['<'] = ",",
+        ['>'] = ".", ['?'] = "/", ['~'] = "`",
+    };
 
     private const int SmXVirtualScreen = 76;
     private const int SmYVirtualScreen = 77;
@@ -79,21 +88,20 @@ public sealed class InterceptionBackend : IInputBackend
 
         var stroke = new InterceptionStroke
         {
-            type = InterceptionMouse,
-            code = MouseMoveAbsolute,
-            state = 0,
+            mouseState = 0,
+            mouseFlags = MouseMoveAbsolute | MouseVirtualDesktop,
+            rolling = 0,
             x = nx,
             y = ny,
-            rolling = 0,
         };
-        Send(ref stroke);
+        Send(InterceptionMouse, ref stroke);
         _lastX = x;
         _lastY = y;
     }
 
     public void Button(string button, bool down)
     {
-        ushort code = (button.ToLowerInvariant(), down) switch
+        ushort state = (button.ToLowerInvariant(), down) switch
         {
             ("left", true) => MouseLeftDown,
             ("left", false) => MouseLeftUp,
@@ -103,25 +111,19 @@ public sealed class InterceptionBackend : IInputBackend
             ("middle", false) => MouseMiddleUp,
             _ => throw new ArgumentException($"unknown button '{button}'"),
         };
-        var stroke = new InterceptionStroke { type = InterceptionMouse, code = code };
-        Send(ref stroke);
+        var stroke = new InterceptionStroke { mouseState = state };
+        Send(InterceptionMouse, ref stroke);
     }
 
     public void Wheel(int delta)
     {
-        int notches = delta / 120;
-        if (notches == 0 && delta != 0)
-        {
-            notches = Math.Sign(delta);
-        }
         var stroke = new InterceptionStroke
         {
-            type = InterceptionMouse,
-            code = MouseWheelFlag,
-            state = 0,
-            rolling = (short)Math.Clamp(notches, short.MinValue, short.MaxValue),
+            mouseState = MouseWheelFlag,
+            mouseFlags = 0,
+            rolling = (short)Math.Clamp(delta, short.MinValue, short.MaxValue),
         };
-        Send(ref stroke);
+        Send(InterceptionMouse, ref stroke);
     }
 
     public void Key(string key, bool down)
@@ -134,35 +136,67 @@ public sealed class InterceptionBackend : IInputBackend
         ushort scan = (ushort)MapVirtualKey(vk, 0);
         var stroke = new InterceptionStroke
         {
-            type = InterceptionKeyboard,
-            code = scan,
-            state = (ushort)((down ? KeyDown : KeyUpFlag) | (extended ? KeyE0 : 0)),
+            keyCode = scan,
+            keyState = (ushort)((down ? KeyDown : KeyUpFlag) | (extended ? KeyE0 : 0)),
         };
-        Send(ref stroke);
+        Send(InterceptionKeyboard, ref stroke);
     }
 
     public void Text(string text)
     {
         // Driver-level Unicode is not exposed; replay logical keys instead.
-        foreach (char ch in text)
+        for (int i = 0; i < text.Length; i++)
         {
-            string name = ch.ToString();
-            if (KeyMap.TryResolve(name, out _, out _))
+            char ch = text[i];
+            if (ch == '\n' && i > 0 && text[i - 1] == '\r')
+            {
+                continue;
+            }
+            string? name = ch switch
+            {
+                ' ' => "space",
+                '\n' or '\r' => "enter",
+                '\t' => "tab",
+                '\b' => "backspace",
+                _ => null,
+            };
+            bool shift = false;
+
+            if (name is null && ShiftedChars.TryGetValue(ch, out string? baseKey))
+            {
+                name = baseKey;
+                shift = true;
+            }
+            else if (name is null)
+            {
+                name = ch.ToString();
+                shift = char.IsAsciiLetterUpper(ch);
+            }
+
+            if (!KeyMap.TryResolve(name, out _, out _))
+            {
+                continue;
+            }
+
+            if (shift) Key("shift", true);
+            try
             {
                 Key(name, true);
                 Key(name, false);
             }
+            finally
+            {
+                if (shift) Key("shift", false);
+            }
         }
     }
 
-    private void Send(ref InterceptionStroke stroke)
+    private void Send(int device, ref InterceptionStroke stroke)
     {
-        // The device handle for the first keyboard/mouse is numerically the
-        // same as the stroke type (INTERCEPTION_KEYBOARD(0) == 1,
-        // INTERCEPTION_MOUSE(0) == 11), which is why stroke.type can be used
-        // here.  interception_send signature:
+        // The device handle for the first keyboard/mouse is numerically
+        // INTERCEPTION_KEYBOARD(0) == 1, INTERCEPTION_MOUSE(0) == 11.
         //   int interception_send(context, device, const stroke *, nstroke)
-        uint sent = interception_send(_context, stroke.type, ref stroke, 1);
+        uint sent = interception_send(_context, device, ref stroke, 1);
         if (sent != 1)
         {
             throw new InvalidOperationException("interception_send rejected the stroke");
@@ -178,16 +212,22 @@ public sealed class InterceptionBackend : IInputBackend
         }
     }
 
-    [StructLayout(LayoutKind.Explicit)]
+    [StructLayout(LayoutKind.Explicit, Size = 20)]
     private struct InterceptionStroke
     {
-        [FieldOffset(0)] public ushort type;
-        [FieldOffset(2)] public ushort code;
-        [FieldOffset(4)] public ushort state;
-        [FieldOffset(8)] public uint information;
-        [FieldOffset(8)] public short rolling;
-        [FieldOffset(12)] public int x;
-        [FieldOffset(16)] public int y;
+        // InterceptionKeyStroke: code (0), state (2), information (4)
+        [FieldOffset(0)] public ushort keyCode;
+        [FieldOffset(2)] public ushort keyState;
+        [FieldOffset(4)] public uint keyInformation;
+
+        // InterceptionMouseStroke: state (0), flags (2), rolling (4),
+        //                          x (8), y (12), information (16)
+        [FieldOffset(0)] public ushort mouseState;
+        [FieldOffset(2)] public ushort mouseFlags;
+        [FieldOffset(4)] public short rolling;
+        [FieldOffset(8)] public int x;
+        [FieldOffset(12)] public int y;
+        [FieldOffset(16)] public uint mouseInformation;
     }
 
     [DllImport("interception.dll", CallingConvention = CallingConvention.Cdecl)]

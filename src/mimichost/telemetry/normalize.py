@@ -80,6 +80,7 @@ def _parse_time(value: Any) -> datetime:
             )
         return datetime.fromtimestamp(value, tz=timezone.utc)
     text = str(value).strip()
+    text = re.sub(r"(\.\d{6})\d+", r"\1", text)
     for fmt in (
         "%Y-%m-%dT%H:%M:%S.%f%z",
         "%Y-%m-%dT%H:%M:%S%z",
@@ -135,6 +136,12 @@ def normalise_record(record: dict[str, Any], channel: Channel | None = None) -> 
             ),
         )
     )
+    has_new_pid = _first(record, ("NewProcessId",)) not in ("", None)
+    parent_pid_keys = (
+        (SysmonFields.PARENT_PROCESS_ID, "ProcessId")
+        if has_new_pid
+        else (SysmonFields.PARENT_PROCESS_ID,)
+    )
     return TelemetryEvent(
         ts=_parse_time(_first(record, _TIME_KEYS, 0)),
         channel=channel,
@@ -144,8 +151,8 @@ def normalise_record(record: dict[str, Any], channel: Channel | None = None) -> 
         image=image,
         parent_image=parent,
         command_line=str(_first(record, (SysmonFields.COMMAND_LINE, "command_line"))),
-        process_id=_maybe_int(_first(record, (SysmonFields.PROCESS_ID, "NewProcessId"))),
-        parent_process_id=_maybe_int(_first(record, (SysmonFields.PARENT_PROCESS_ID, "ProcessId"))),
+        process_id=_maybe_int(_first(record, ("NewProcessId", SysmonFields.PROCESS_ID))),
+        parent_process_id=_maybe_int(_first(record, parent_pid_keys)),
         target=target,
         raw={k: _stringify(v) for k, v in record.items()},
     )
@@ -180,8 +187,11 @@ def parse_jsonl(path: str | Path) -> list[TelemetryEvent]:
                 rec = json.loads(line)
             except json.JSONDecodeError:
                 continue
-            if isinstance(rec, dict) and "Event" in rec and isinstance(rec["Event"], dict):
-                rec = {**rec["Event"], **rec.get("EventData", {})}
+            if not isinstance(rec, dict):
+                continue
+            if "Event" in rec and isinstance(rec["Event"], dict):
+                event_data = rec.get("EventData")
+                rec = {**rec["Event"], **(event_data if isinstance(event_data, dict) else {})}
             out.append(normalise_record(rec))
     out.sort(key=lambda e: e.ts)
     return out
@@ -196,7 +206,30 @@ def parse_csv(path: str | Path) -> list[TelemetryEvent]:
             payload = row.get("Payload") or row.get("PayloadData1") or ""
             merged: dict[str, Any] = dict(row)
             for extra in (payload, row.get("PayloadData2", ""), row.get("PayloadData3", "")):
-                if isinstance(extra, str) and ":" in extra:
+                if not isinstance(extra, str):
+                    continue
+                stripped = extra.strip()
+                if stripped.startswith("{"):
+                    try:
+                        parsed = json.loads(stripped)
+                    except json.JSONDecodeError:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        event_data = parsed.get("EventData")
+                        if isinstance(event_data, dict):
+                            data_items = event_data.get("Data")
+                            if isinstance(data_items, list):
+                                for item in data_items:
+                                    if isinstance(item, dict) and "@Name" in item:
+                                        merged.setdefault(str(item["@Name"]), item.get("#text", ""))
+                            else:
+                                for k, v in event_data.items():
+                                    merged.setdefault(str(k), v)
+                        else:
+                            for k, v in parsed.items():
+                                merged.setdefault(str(k), v)
+                        continue
+                if ":" in extra:
                     for part in re.split(r"[;\n]", extra):
                         if ":" in part:
                             k, _, v = part.partition(":")

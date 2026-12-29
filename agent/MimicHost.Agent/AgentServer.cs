@@ -236,8 +236,7 @@ public sealed class AgentServer : IDisposable
                 if (reply is null || !IsCurrentClient(generation) || clientToken.IsCancellationRequested) break;
                 writer.WriteLine(Json.Serialize(reply));
 
-                if ((reply.Ok && request.Op == "abort") ||
-                    (!reply.Ok && (reply.Error?.Contains("stopping") ?? false)))
+                if (_abort)
                 {
                     try { _listener.Stop(); } catch (SocketException) { } catch (ObjectDisposedException) { }
                     break;
@@ -307,7 +306,8 @@ public sealed class AgentServer : IDisposable
             {
                 string button = ArgString(request, "button") ?? "left";
                 bool down = ArgBool(request, "down");
-                if (args.ContainsKey("x") && args.ContainsKey("y"))
+                if (args.TryGetValue("x", out var xv) && xv.ValueKind == JsonValueKind.Number &&
+                    args.TryGetValue("y", out var yv) && yv.ValueKind == JsonValueKind.Number)
                 {
                     var (x, y) = NormalisedPoint(args);
                     _input.Move(x, y);
@@ -520,8 +520,8 @@ public sealed class AgentServer : IDisposable
 
     private static (int X, int Y) NormalisedPoint(Dictionary<string, JsonElement> args)
     {
-        double nx = args.TryGetValue("x", out var xv) ? xv.GetDouble() : 0.5;
-        double ny = args.TryGetValue("y", out var yv) ? yv.GetDouble() : 0.5;
+        double nx = ReadNormalisedCoord(args, "x");
+        double ny = ReadNormalisedCoord(args, "y");
         nx = Math.Clamp(nx, 0.0, 1.0);
         ny = Math.Clamp(ny, 0.0, 1.0);
 
@@ -530,6 +530,19 @@ public sealed class AgentServer : IDisposable
         int width = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
         int height = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
         return (left + (int)(nx * (width - 1)), top + (int)(ny * (height - 1)));
+    }
+
+    private static double ReadNormalisedCoord(Dictionary<string, JsonElement> args, string name)
+    {
+        if (!args.TryGetValue(name, out var value))
+        {
+            return 0.5;
+        }
+        if (value.ValueKind != JsonValueKind.Number || !value.TryGetDouble(out double coord) || !double.IsFinite(coord))
+        {
+            throw new ArgumentException($"coordinate '{name}' must be a finite number");
+        }
+        return coord;
     }
 
     private static string? ArgString(AgentRequest request, string name) =>

@@ -9,6 +9,7 @@ payload as JSON so drill-down never needs a schema migration.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import timezone
 from pathlib import Path
 from typing import Any
 
@@ -60,7 +61,7 @@ class TelemetryStore:
     def insert(self, events: Iterable[TelemetryEvent]) -> int:
         rows = [
             (
-                e.ts.replace(tzinfo=None) if e.ts.tzinfo else e.ts,
+                e.ts.astimezone(timezone.utc).replace(tzinfo=None) if e.ts.tzinfo else e.ts,
                 e.channel.value,
                 e.event_id,
                 e.host,

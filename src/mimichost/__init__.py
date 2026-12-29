@@ -28,6 +28,8 @@ from mimichost.models import (
     TimelineEvent,
     WorkflowTemplate,
 )
+from mimichost.persona.calibrate import fit_persona, fit_persona_from_paths
+from mimichost.persona.profile import PersonaProfile, load_profile, save_profile
 
 __all__ = [
     "ActionKind",
@@ -39,6 +41,7 @@ __all__ = [
     "InputEvent",
     "InputKind",
     "Persona",
+    "PersonaProfile",
     "Role",
     "RunPlan",
     "ScoreReport",
@@ -48,4 +51,8 @@ __all__ = [
     "TimelineEvent",
     "WorkflowTemplate",
     "__version__",
+    "fit_persona",
+    "fit_persona_from_paths",
+    "load_profile",
+    "save_profile",
 ]

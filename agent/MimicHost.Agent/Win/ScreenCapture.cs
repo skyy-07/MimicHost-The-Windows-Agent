@@ -36,8 +36,10 @@ public static class ScreenCapture
 
         int left = x ?? vLeft;
         int top = y ?? vTop;
-        int w = Math.Clamp(width ?? vWidth, 1, 16384);
-        int h = Math.Clamp(height ?? vHeight, 1, 16384);
+        int defaultWidth = vWidth - (left - vLeft);
+        int defaultHeight = vHeight - (top - vTop);
+        int w = Math.Clamp(width ?? defaultWidth, 1, 16384);
+        int h = Math.Clamp(height ?? defaultHeight, 1, 16384);
 
         using var bitmap = new Bitmap(w, h, PixelFormat.Format32bppArgb);
         using (var graphics = Graphics.FromImage(bitmap))

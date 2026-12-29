@@ -89,7 +89,7 @@ main {
 .persona-panel { grid-area: persona; }
 .chart-panel { grid-area: chart; }
 .score-panel { grid-area: score; }
-.run-panel { grid-area: run; grid-column: span 2; }
+.run-panel { grid-area: run; }
 .timeline-panel { grid-area: timeline; }
 
 @media (max-width: 1280px) {

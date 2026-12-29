@@ -116,6 +116,17 @@ public sealed class SendInputBackend : IInputBackend
     {
         if (!KeyMap.TryResolve(key, out ushort vk, out bool extended))
         {
+            if (key.Length == 1 && !char.IsControl(key[0]) && !char.IsSurrogate(key[0]))
+            {
+                SendUnicode(key[0], down);
+                return;
+            }
+            if (key.Length == 2 && char.IsSurrogatePair(key, 0))
+            {
+                SendUnicode(key[0], down);
+                SendUnicode(key[1], down);
+                return;
+            }
             throw new ArgumentException($"unmapped key '{key}'");
         }
 
@@ -143,8 +154,26 @@ public sealed class SendInputBackend : IInputBackend
 
     public void Text(string text)
     {
-        foreach (char ch in text)
+        for (int i = 0; i < text.Length; i++)
         {
+            char ch = text[i];
+            if (ch == '\n' && i > 0 && text[i - 1] == '\r')
+            {
+                continue;
+            }
+            string? keyName = ch switch
+            {
+                '\n' or '\r' => "enter",
+                '\t' => "tab",
+                '\b' => "backspace",
+                _ => null,
+            };
+            if (keyName is not null)
+            {
+                Key(keyName, true);
+                Key(keyName, false);
+                continue;
+            }
             SendUnicode(ch, true);
             SendUnicode(ch, false);
         }

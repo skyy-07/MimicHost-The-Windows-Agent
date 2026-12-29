@@ -25,21 +25,26 @@ public sealed class AgentPolicy
             return "process launching is disabled (start the agent with --allow-launch)";
         }
 
-        string name = executable.Replace('/', '\\');
-        int slash = name.LastIndexOf('\\');
-        if (slash >= 0) name = name[(slash + 1)..];
+        string name = NormaliseName(executable);
 
         if (Allowed.Count == 0)
         {
             return "no executables are allow-listed";
         }
 
-        if (!Allowed.Contains(name))
+        if (!Allowed.Any(entry => string.Equals(NormaliseName(entry), name, StringComparison.OrdinalIgnoreCase)))
         {
             return $"'{name}' is not allow-listed";
         }
 
         return null;
+    }
+
+    private static string NormaliseName(string executable)
+    {
+        string name = executable.Replace('/', '\\');
+        int slash = name.LastIndexOf('\\');
+        return slash >= 0 ? name[(slash + 1)..] : name;
     }
 
     public string? ValidateToken(string? presented)

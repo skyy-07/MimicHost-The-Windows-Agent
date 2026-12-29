@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
+import sys
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -37,7 +39,14 @@ from mimichost.perception import (
     TransitionResult,
     create_default_ocr_engine,
 )
-from mimichost.persona import PersonaFactory
+from mimichost.persona import (
+    ConsentRequiredError,
+    PersonaFactory,
+    ProfileVersionError,
+    fit_persona_from_paths,
+    load_profile,
+    save_profile,
+)
 from mimichost.runner import SimulationRunner
 from mimichost.telemetry import (
     TelemetryStore,
@@ -57,6 +66,17 @@ app = typer.Typer(
     rich_markup_mode="rich",
     help="MimicHost — neuromorphic Windows telemetry & persona simulation engine.",
 )
+
+# Windows legacy consoles default to code pages such as cp1252, which cannot
+# encode the Unicode characters rich renders (spinners, em dashes).  Replace
+# unencodable glyphs instead of crashing when output is piped or the code page
+# lacks the glyphs.  This is a no-op on UTF-8 capable terminals.
+if sys.platform == "win32":
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            with contextlib.suppress(Exception):
+                _stream.reconfigure(errors="replace")
+
 console = Console()
 
 
@@ -129,9 +149,103 @@ def personas(
     console.print(_persona_table(people))
 
 
+@app.command("fit-persona")
+def fit_persona_cmd(
+    inputs: list[Path] = typer.Option(
+        ...,
+        "--input",
+        "-i",
+        exists=True,
+        help="Consented RunPlan JSON, EVTX, CSV, JSONL file, or directory (repeatable).",
+    ),
+    out: Path = typer.Option(
+        Path("runs/persona.json"),
+        "--out",
+        "-o",
+        help="Output versioned persona profile JSON.",
+    ),
+    consent_ref: str | None = typer.Option(
+        None,
+        "--consent-ref",
+        help="Required consent/authorisation reference recorded in provenance (see docs/RESPONSIBLE_USE.md).",
+    ),
+    acknowledge_consent: bool = typer.Option(
+        False,
+        "--acknowledge-consent",
+        help="Confirm explicit authorisation and aggregate-only fitting per docs/RESPONSIBLE_USE.md.",
+    ),
+    source_id: str | None = typer.Option(
+        None,
+        "--source-id",
+        help="Optional anonymised source label (defaults to SHA-256 fingerprint).",
+    ),
+    persona_id: str | None = typer.Option(
+        None,
+        "--persona-id",
+        help="Optional calibrated persona identifier.",
+    ),
+    fmt: str = typer.Option("auto", "--format", help="auto|plan|evtx|csv|jsonl"),
+    desktop_width: int = typer.Option(1920, "--desktop-width", min=320),
+    desktop_height: int = typer.Option(1080, "--desktop-height", min=240),
+) -> None:
+    """Fit a versioned, privacy-preserving persona profile from consented telemetry."""
+    if not consent_ref or not consent_ref.strip() or not acknowledge_consent:
+        console.print(
+            Panel(
+                "Refusing to calibrate without explicit consent metadata. Pass both "
+                "[bold]--consent-ref <ID>[/bold] and [bold]--acknowledge-consent[/bold] "
+                "to confirm you are using authorised, consented telemetry per "
+                "[bold]docs/RESPONSIBLE_USE.md[/bold].",
+                title="Consent gate",
+                border_style="red",
+            )
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        profile = fit_persona_from_paths(
+            inputs,
+            consent_ref=consent_ref,
+            acknowledge_consent=acknowledge_consent,
+            source_id=source_id,
+            persona_id=persona_id,
+            fmt=fmt,
+            desktop=(desktop_width, desktop_height),
+        )
+    except ConsentRequiredError as exc:
+        console.print(Panel(str(exc), title="Consent gate", border_style="red"))
+        raise typer.Exit(code=2) from exc
+    except ValueError as exc:
+        raise typer.BadParameter(str(exc)) from exc
+
+    save_profile(profile, out)
+    table = Table(title=f"Calibrated persona {profile.persona_id} (schema {profile.schema_version})")
+    table.add_column("parameter")
+    table.add_column("value", justify="right")
+    table.add_column("n", justify="right")
+    table.add_column("conf", justify="right")
+    table.add_column("source", justify="left")
+    for name, diag in profile.diagnostics.items():
+        val_str = (
+            f"{diag.value[0]:g}–{diag.value[1]:g}"
+            if isinstance(diag.value, tuple)
+            else (f"{diag.value:g}" if isinstance(diag.value, float) else str(diag.value))
+        )
+        src = f"fallback ({diag.fallback_reason})" if diag.used_fallback else diag.method
+        table.add_row(name, val_str, str(diag.sample_count), f"{diag.confidence:.2f}", src)
+    console.print(table)
+    console.print(f"profile written to [bold]{out}[/bold] (source_id={profile.provenance.source_id})")
+
+
 @app.command()
 def simulate(
     persona_id: str | None = typer.Option(None, "--persona", help="Persona id from the cohort."),
+    profile: Path | None = typer.Option(
+        None,
+        "--profile",
+        exists=True,
+        help="Calibrated persona profile JSON (mutually exclusive with --persona).",
+    ),
     seed: int = typer.Option(20260101, "--seed", help="Cohort seed."),
     run_seed: int | None = typer.Option(None, "--run-seed", help="Overrides the persona-derived RNG seed."),
     day: str | None = typer.Option(None, "--day", help="YYYY-MM-DD (defaults to next workday)."),
@@ -145,7 +259,19 @@ def simulate(
     token: str | None = typer.Option(None, "--token", help="Agent handshake token."),
 ) -> None:
     """Simulate a work session and optionally replay it."""
-    p = _load_persona(persona_id, seed)
+    if profile is not None and persona_id is not None:
+        raise typer.BadParameter("pass either --profile or --persona, not both")
+    if profile is not None:
+        try:
+            loaded_profile = load_profile(profile)
+        except ProfileVersionError as exc:
+            console.print(Panel(str(exc), title="Incompatible profile", border_style="red"))
+            raise typer.Exit(code=2) from exc
+        except ValueError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        p = loaded_profile.to_persona()
+    else:
+        p = _load_persona(persona_id, seed)
     d = date.fromisoformat(day) if day else _next_workday(p)
     with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console) as prog:
         task = prog.add_task(f"Simulating {p.display_name} on {d} …", total=None)
@@ -184,7 +310,9 @@ def simulate(
         raise typer.Exit(code=2)
 
     policy = SafetyPolicy(
-        allowed_executables=frozenset(a.lower() for a in allow),
+        allowed_executables=frozenset(
+            a.replace("/", "\\").rsplit("\\", 1)[-1].lower() for a in allow
+        ),
         allow_launch=bool(allow) and arm,
         max_duration_s=hours * 3600.0 + 60,
     )
@@ -242,6 +370,7 @@ def score(
         )
     )
     if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
         console.print(f"report written to {out}")
 
@@ -254,15 +383,19 @@ def ingest(
 ) -> None:
     """Normalise an event-log export into the DuckDB store."""
     suffix = path.suffix.lower()
-    kind = fmt if fmt != "auto" else {"evtx": "evtx", ".evtx": "evtx", ".csv": "csv", ".jsonl": "jsonl"}.get(
-        suffix, "jsonl"
+    kind = (
+        fmt.lower()
+        if fmt.lower() != "auto"
+        else {".evtx": "evtx", ".csv": "csv", ".jsonl": "jsonl"}.get(suffix, "jsonl")
     )
     if kind == "evtx":
         events = parse_evtx(path)
     elif kind == "csv":
         events = parse_csv(path)
-    else:
+    elif kind == "jsonl":
         events = parse_jsonl(path)
+    else:
+        raise typer.BadParameter(f"unknown format {fmt!r} (expected auto, evtx, csv, or jsonl)")
 
     with TelemetryStore(db) as store:
         n = store.insert(events)
@@ -284,7 +417,16 @@ def export_telemetry(
 ) -> None:
     """Project a plan onto Sysmon-shaped events (for ingestion tests)."""
     plan = load_plan(run)
-    p = _load_persona(plan.persona_id, seed)
+    try:
+        p = _load_persona(plan.persona_id, seed)
+    except typer.BadParameter:
+        # ``mimichost demo`` generates a 4-person cohort, which yields different IDs
+        # from the default 6-person cohort for the same seed.
+        demo_people = PersonaFactory(seed=seed).cohort(4)
+        match = next((person for person in demo_people if person.persona_id == plan.persona_id), None)
+        if match is None:
+            raise
+        p = match
     events = plan_to_telemetry(plan, p)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", encoding="utf-8") as fh:
