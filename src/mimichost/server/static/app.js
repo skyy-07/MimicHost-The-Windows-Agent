@@ -4,7 +4,6 @@ const $ = (sel) => document.querySelector(sel);
 
 const state = {
   personas: [],
-  personaSeed: null,
   run: null,
   report: null,
   busy: false,
@@ -291,10 +290,9 @@ function drawGauge(score, colour) {
 /* actions                                                            */
 /* ------------------------------------------------------------------ */
 
-async function loadPersonas(seed = Number($("#seed").value) || 20260101) {
-  const data = await api(`/api/personas?seed=${encodeURIComponent(seed)}`);
+async function loadPersonas() {
+  const data = await api("/api/personas");
   state.personas = data.personas;
-  state.personaSeed = seed;
   const select = $("#persona-select");
   select.innerHTML = "";
   for (const p of data.personas) {
@@ -312,11 +310,8 @@ async function runSimulation() {
   setStatus("simulating", "busy");
   try {
     const hours = Number($("#hours").value);
-    const seed = Number($("#seed").value) || 20260101;
-    if (state.personaSeed !== seed) {
-      await loadPersonas(seed);
-    }
     const personaId = $("#persona-select").value || null;
+    const seed = Number($("#seed").value) || 20260101;
     const distractions = $("#distractions").checked;
 
     const sim = await api("/api/simulate", {

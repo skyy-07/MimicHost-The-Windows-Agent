@@ -21,7 +21,6 @@ from __future__ import annotations
 import base64
 import binascii
 import json
-import math
 import os
 import re
 import shutil
@@ -62,7 +61,6 @@ _FENCED_JSON_RE = re.compile(r"```(?:json)?\s*(\{.*?\})\s*```", re.DOTALL | re.I
 # untrusted values are never interpolated into PowerShell source code.
 _WINDOWS_OCR_SCRIPT = r"""
 $ErrorActionPreference = "Stop"
-[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 Add-Type -AssemblyName System.Runtime.WindowsRuntime
 [void][Windows.Graphics.Imaging.BitmapDecoder, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
 [void][Windows.Graphics.Imaging.SoftwareBitmap, Windows.Graphics.Imaging, ContentType=WindowsRuntime]
@@ -404,21 +402,17 @@ class TesseractOcrEngine(OcrEngine):
         except ImportError:
             return self._recognize_via_cli(png_bytes)
 
-        prev_cmd = pytesseract.pytesseract.tesseract_cmd
         if self.cmd != "tesseract":
             pytesseract.pytesseract.tesseract_cmd = self.cmd
-        try:
-            with Image.open(io.BytesIO(png_bytes)) as img:
-                width, height = img.size
-                data: dict[str, list[Any]] = pytesseract.image_to_data(
-                    img,
-                    lang=self.lang,
-                    config=f"--psm {self.psm}",
-                    output_type=pytesseract.Output.DICT,
-                )
-        finally:
-            if self.cmd != "tesseract":
-                pytesseract.pytesseract.tesseract_cmd = prev_cmd
+
+        with Image.open(io.BytesIO(png_bytes)) as img:
+            width, height = img.size
+            data: dict[str, list[Any]] = pytesseract.image_to_data(
+                img,
+                lang=self.lang,
+                config=f"--psm {self.psm}",
+                output_type=pytesseract.Output.DICT,
+            )
         lines = _lines_from_pytesseract_dict(data, min_confidence=self.min_confidence)
         return OcrResult(lines=lines, engine=self.name, image_width=width, image_height=height)
 
@@ -650,41 +644,24 @@ def create_default_ocr_engine() -> OcrEngine | None:
 # --------------------------------------------------------------------------- #
 
 
-def _as_bool(value: Any) -> bool:
-    if isinstance(value, bool):
-        return value
-    if isinstance(value, str):
-        return value.strip().lower() in ("true", "1", "yes")
-    return bool(value)
-
-
 def extract_json_object(text: str) -> dict[str, Any]:
     """Extract a JSON object from raw text or a markdown-fenced code block."""
     stripped = text.strip()
-    decoder = json.JSONDecoder()
     if stripped.startswith("{"):
-        try:
-            parsed, _ = decoder.raw_decode(stripped)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-    for match in _FENCED_JSON_RE.finditer(stripped):
-        try:
-            parsed = json.loads(match.group(1))
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            continue
-    idx = stripped.find("{")
-    while idx != -1:
-        try:
-            parsed, _ = decoder.raw_decode(stripped, idx)
-            if isinstance(parsed, dict):
-                return parsed
-        except json.JSONDecodeError:
-            pass
-        idx = stripped.find("{", idx + 1)
+        parsed = json.loads(stripped)
+        if isinstance(parsed, dict):
+            return parsed
+    match = _FENCED_JSON_RE.search(stripped)
+    if match:
+        parsed = json.loads(match.group(1))
+        if isinstance(parsed, dict):
+            return parsed
+    start = stripped.find("{")
+    end = stripped.rfind("}")
+    if start != -1 and end > start:
+        parsed = json.loads(stripped[start : end + 1])
+        if isinstance(parsed, dict):
+            return parsed
     raise ValueError("vision response did not contain a JSON object")
 
 
@@ -755,11 +732,11 @@ def _parse_optional_bbox(
 ) -> BoundingBox | None:
     if not all(k in data for k in ("left", "top", "width", "height")):
         return None
-    raw_vals = (data["left"], data["top"], data["width"], data["height"])
-    if any(isinstance(v, bool) for v in raw_vals):
-        return None
     try:
-        left_f, top_f, width_f, height_f = (float(v) for v in raw_vals)
+        left_f = float(data["left"])
+        top_f = float(data["top"])
+        width_f = float(data["width"])
+        height_f = float(data["height"])
     except (TypeError, ValueError):
         return None
     if normalized:
@@ -767,8 +744,6 @@ def _parse_optional_bbox(
         top_f *= image_height
         width_f *= image_width
         height_f *= image_height
-    if not all(math.isfinite(v) for v in (left_f, top_f, width_f, height_f)):
-        return None
     if width_f <= 0 or height_f <= 0:
         return None
     return BoundingBox(
@@ -866,13 +841,13 @@ class VisionEndpointClient:
             'If absent, return {"found": false}.'
         )
         data = self._complete(prompt, png_bytes)
-        if not _as_bool(data.get("found", False)):
+        if not data.get("found", False):
             return None
         bbox = _parse_optional_bbox(
             data,
             image_width=image_width,
             image_height=image_height,
-            normalized=_as_bool(data.get("normalized", False)),
+            normalized=bool(data.get("normalized", False)),
         )
         if bbox is None:
             return None
@@ -927,7 +902,7 @@ class VisionEndpointClient:
                     item,
                     image_width=image_width,
                     image_height=image_height,
-                    normalized=_as_bool(item.get("normalized", False)),
+                    normalized=bool(item.get("normalized", False)),
                 )
                 findings.append(
                     VisionStateFinding(

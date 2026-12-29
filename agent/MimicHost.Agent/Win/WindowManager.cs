@@ -44,44 +44,22 @@ public static class WindowManager
     public static bool Focus(string match)
     {
         string target = Normalise(match);
-        if (string.IsNullOrEmpty(target)) return false;
-
         IntPtr handle = IntPtr.Zero;
-        IntPtr titleFallback = IntPtr.Zero;
-        IntPtr emptyMatchFallback = IntPtr.Zero;
+        uint targetPid = 0;
 
         EnumWindows((hWnd, _) =>
         {
             if (!IsWindowVisible(hWnd)) return true;
-            var info = InspectWindow(hWnd, focused: false);
-            bool hasSurface = info is not null && (!string.IsNullOrEmpty(info.Title) || (info.Width > 0 && info.Height > 0));
-            bool processMatch = info is not null &&
-                (string.Equals(info.Process, target, StringComparison.OrdinalIgnoreCase) ||
-                 (!target.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) &&
-                  string.Equals(info.Process, target + ".exe", StringComparison.OrdinalIgnoreCase)));
-            if (processMatch)
+            GetWindowThreadProcessId(hWnd, out uint pid);
+            string? name = ProcessName(pid);
+            if (name is not null && string.Equals(name, target, StringComparison.OrdinalIgnoreCase))
             {
-                if (hasSurface)
-                {
-                    handle = hWnd;
-                    return false;
-                }
-                if (emptyMatchFallback == IntPtr.Zero) emptyMatchFallback = hWnd;
-                return true;
-            }
-            if (hasSurface && titleFallback == IntPtr.Zero && info is not null &&
-                (info.Title.Contains(target, StringComparison.OrdinalIgnoreCase) ||
-                 info.Process.Contains(target, StringComparison.OrdinalIgnoreCase)))
-            {
-                titleFallback = hWnd;
+                handle = hWnd;
+                targetPid = pid;
+                return false;
             }
             return true;
         }, IntPtr.Zero);
-
-        if (handle == IntPtr.Zero)
-        {
-            handle = titleFallback != IntPtr.Zero ? titleFallback : emptyMatchFallback;
-        }
 
         if (handle == IntPtr.Zero) return false;
         if (IsIconic(handle)) ShowWindow(handle, SwRestore);
@@ -174,26 +152,15 @@ public static class WindowManager
 
     public static int? FindExplorerProcessId()
     {
-        Process[] processes = Process.GetProcessesByName("explorer");
-        try
+        foreach (var process in Process.GetProcessesByName("explorer"))
         {
-            foreach (var process in processes)
+            try
             {
-                try
-                {
-                    if (!process.HasExited) return process.Id;
-                }
-                catch (Exception ex) when (ex is InvalidOperationException or System.ComponentModel.Win32Exception) { /* raced or access denied */ }
+                if (!process.HasExited) return process.Id;
             }
-            return null;
+            catch (InvalidOperationException) { /* raced */ }
         }
-        finally
-        {
-            foreach (var process in processes)
-            {
-                process.Dispose();
-            }
-        }
+        return null;
     }
 
     private static string Normalise(string match)

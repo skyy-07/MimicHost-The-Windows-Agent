@@ -2,9 +2,7 @@
 
 from __future__ import annotations
 
-import contextlib
 import json
-import sys
 from datetime import date, timedelta
 from pathlib import Path
 
@@ -66,17 +64,6 @@ app = typer.Typer(
     rich_markup_mode="rich",
     help="MimicHost — neuromorphic Windows telemetry & persona simulation engine.",
 )
-
-# Windows legacy consoles default to code pages such as cp1252, which cannot
-# encode the Unicode characters rich renders (spinners, em dashes).  Replace
-# unencodable glyphs instead of crashing when output is piped or the code page
-# lacks the glyphs.  This is a no-op on UTF-8 capable terminals.
-if sys.platform == "win32":
-    for _stream in (sys.stdout, sys.stderr):
-        if hasattr(_stream, "reconfigure"):
-            with contextlib.suppress(Exception):
-                _stream.reconfigure(errors="replace")
-
 console = Console()
 
 
@@ -310,9 +297,7 @@ def simulate(
         raise typer.Exit(code=2)
 
     policy = SafetyPolicy(
-        allowed_executables=frozenset(
-            a.replace("/", "\\").rsplit("\\", 1)[-1].lower() for a in allow
-        ),
+        allowed_executables=frozenset(a.lower() for a in allow),
         allow_launch=bool(allow) and arm,
         max_duration_s=hours * 3600.0 + 60,
     )
@@ -370,7 +355,6 @@ def score(
         )
     )
     if out:
-        out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
         console.print(f"report written to {out}")
 
@@ -383,19 +367,15 @@ def ingest(
 ) -> None:
     """Normalise an event-log export into the DuckDB store."""
     suffix = path.suffix.lower()
-    kind = (
-        fmt.lower()
-        if fmt.lower() != "auto"
-        else {".evtx": "evtx", ".csv": "csv", ".jsonl": "jsonl"}.get(suffix, "jsonl")
+    kind = fmt if fmt != "auto" else {"evtx": "evtx", ".evtx": "evtx", ".csv": "csv", ".jsonl": "jsonl"}.get(
+        suffix, "jsonl"
     )
     if kind == "evtx":
         events = parse_evtx(path)
     elif kind == "csv":
         events = parse_csv(path)
-    elif kind == "jsonl":
-        events = parse_jsonl(path)
     else:
-        raise typer.BadParameter(f"unknown format {fmt!r} (expected auto, evtx, csv, or jsonl)")
+        events = parse_jsonl(path)
 
     with TelemetryStore(db) as store:
         n = store.insert(events)
@@ -417,16 +397,7 @@ def export_telemetry(
 ) -> None:
     """Project a plan onto Sysmon-shaped events (for ingestion tests)."""
     plan = load_plan(run)
-    try:
-        p = _load_persona(plan.persona_id, seed)
-    except typer.BadParameter:
-        # ``mimichost demo`` generates a 4-person cohort, which yields different IDs
-        # from the default 6-person cohort for the same seed.
-        demo_people = PersonaFactory(seed=seed).cohort(4)
-        match = next((person for person in demo_people if person.persona_id == plan.persona_id), None)
-        if match is None:
-            raise
-        p = match
+    p = _load_persona(plan.persona_id, seed)
     events = plan_to_telemetry(plan, p)
     out.parent.mkdir(parents=True, exist_ok=True)
     with out.open("w", encoding="utf-8") as fh:

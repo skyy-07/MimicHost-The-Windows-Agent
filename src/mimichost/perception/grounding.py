@@ -17,7 +17,6 @@ minimum-jerk / WindMouse trajectories produced by
 
 from __future__ import annotations
 
-import logging
 import math
 import re
 import time
@@ -54,8 +53,6 @@ __all__ = [
     "TargetSpec",
     "match_ocr_text",
 ]
-
-logger = logging.getLogger(__name__)
 
 DEFAULT_SCREEN: dict[str, int] = {
     "left": 0,
@@ -307,8 +304,7 @@ class GroundingResolver:
         ):
             try:
                 uia_hit = self._resolve_uia(backend, target, screen=screen)
-            except Exception as exc:
-                logger.warning("UIA grounding failed: %s: %s", type(exc).__name__, exc)
+            except Exception:
                 uia_hit = None
             if uia_hit is not None:
                 return uia_hit
@@ -323,10 +319,9 @@ class GroundingResolver:
                 shot = backend.screenshot(x=rx, y=ry, width=rw, height=rh)
             else:
                 shot = backend.screenshot()
-        except Exception as exc:
-            logger.warning("Screenshot capture failed during grounding: %s: %s", type(exc).__name__, exc)
-            return None
-        frame = ScreenshotFrame.from_backend_response(shot)
+            frame = ScreenshotFrame.from_backend_response(shot)
+        except Exception:
+            frame = None
         if frame is None:
             return None
 
@@ -342,15 +337,18 @@ class GroundingResolver:
         if self.ocr_engine is not None and search_label:
             try:
                 ocr_result = self.ocr_engine.recognize(frame.png_bytes)
-                match = match_ocr_text(
+            except Exception:
+                ocr_result = None
+            match = (
+                match_ocr_text(
                     search_label,
                     ocr_result,
                     min_confidence=target.min_confidence,
                     min_match_score=target.min_match_score,
                 )
-            except Exception as exc:
-                logger.warning("OCR grounding failed: %s: %s", type(exc).__name__, exc)
-                match = None
+                if ocr_result is not None
+                else None
+            )
             if match is not None:
                 elem = match.bbox.to_element_dict(
                     name=match.text,
@@ -384,8 +382,7 @@ class GroundingResolver:
                     image_width=frame.width,
                     image_height=frame.height,
                 )
-            except Exception as exc:
-                logger.warning("Vision grounding failed: %s: %s", type(exc).__name__, exc)
+            except Exception:
                 vision_match = None
             if vision_match is not None and vision_match.confidence >= target.min_confidence:
                 elem = vision_match.bbox.to_element_dict(
@@ -626,16 +623,29 @@ class GroundedPointerController:
         on_event: Callable[[MouseEvent], None] | None = None,
     ) -> GroundedActionResult:
         """Resolve (if needed), move along a human trajectory, click, and verify state."""
-        resolved = (
-            target
-            if isinstance(target, GroundedTarget)
-            else self.resolver.resolve(backend, target, screen=screen)
-        )
+        try:
+            resolved = (
+                target
+                if isinstance(target, GroundedTarget)
+                else self.resolver.resolve(backend, target, screen=screen)
+            )
+        except Exception as exc:
+            return GroundedActionResult(
+                ok=False,
+                error=f"target resolution failed: {type(exc).__name__}: {exc}",
+            )
         if resolved is None:
             return GroundedActionResult(ok=False, error="target could not be resolved")
 
         if self.state_verifier is not None and expect is not None and before_frame is None:
-            before_frame = self.state_verifier.capture_frame(backend)
+            try:
+                before_frame = self.state_verifier.capture_frame(backend)
+            except Exception as exc:
+                return GroundedActionResult(
+                    ok=False,
+                    target=resolved,
+                    error=f"pre-action screenshot failed: {type(exc).__name__}: {exc}",
+                )
 
         move_result = self.move_to_target(
             backend,
@@ -665,11 +675,18 @@ class GroundedPointerController:
 
         transition: TransitionResult | None = None
         if self.state_verifier is not None and expect is not None:
-            transition = self.state_verifier.verify_transition(
-                backend,
-                expect,
-                before_frame=before_frame,
-            )
+            try:
+                transition = self.state_verifier.verify_transition(
+                    backend,
+                    expect,
+                    before_frame=before_frame,
+                )
+            except Exception as exc:
+                transition = TransitionResult(
+                    ok=False,
+                    status="perception_error",
+                    message=f"verification failed: {type(exc).__name__}: {exc}",
+                )
             return GroundedActionResult(
                 ok=transition.ok,
                 target=resolved,

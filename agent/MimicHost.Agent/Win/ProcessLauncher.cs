@@ -32,22 +32,16 @@ public static class ProcessLauncher
         if (parent == IntPtr.Zero) return null;
 
         IntPtr attributeList = IntPtr.Zero;
-        bool attributeListInitialized = false;
         IntPtr parentValue = IntPtr.Zero;
         try
         {
             nuint size = 0;
             InitializeProcThreadAttributeList(IntPtr.Zero, 1, 0, ref size);
-            if (size == 0)
-            {
-                return null;
-            }
             attributeList = Marshal.AllocHGlobal((int)size);
             if (!InitializeProcThreadAttributeList(attributeList, 1, 0, ref size))
             {
                 return null;
             }
-            attributeListInitialized = true;
 
             // UpdateProcThreadAttribute expects a pointer to the attribute
             // value, not the handle itself.
@@ -106,10 +100,7 @@ public static class ProcessLauncher
             }
             if (attributeList != IntPtr.Zero)
             {
-                if (attributeListInitialized)
-                {
-                    DeleteProcThreadAttributeList(attributeList);
-                }
+                DeleteProcThreadAttributeList(attributeList);
                 Marshal.FreeHGlobal(attributeList);
             }
             CloseHandle(parent);

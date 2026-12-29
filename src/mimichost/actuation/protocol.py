@@ -60,10 +60,7 @@ class Request:
         payload = json.loads(line)
         if not isinstance(payload, dict) or "op" not in payload:
             raise AgentError(f"malformed request: {payload!r}")
-        raw_args = payload.get("args")
-        if raw_args is not None and not isinstance(raw_args, dict):
-            raise AgentError(f"malformed request args: {raw_args!r}")
-        return Request(int(payload.get("id", 0)), str(payload["op"]), dict(raw_args or {}))
+        return Request(int(payload.get("id", 0)), str(payload["op"]), dict(payload.get("args") or {}))
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,15 +73,10 @@ class Reply:
     @staticmethod
     def decode(line: bytes | str) -> Reply:
         payload = json.loads(line)
-        if not isinstance(payload, dict):
-            raise AgentError(f"malformed reply: {payload!r}")
-        raw_data = payload.get("data")
-        if raw_data is not None and not isinstance(raw_data, dict):
-            raise AgentError(f"malformed reply data: {raw_data!r}")
         return Reply(
             id=int(payload.get("id", 0)),
             ok=bool(payload.get("ok", False)),
-            data=dict(raw_data or {}),
+            data=dict(payload.get("data") or {}),
             error=payload.get("error"),
         )
 

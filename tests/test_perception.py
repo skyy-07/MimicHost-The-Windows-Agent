@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
-import io
+import importlib.util
 import json
 import math
+import struct
 import subprocess
+import zlib
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -51,12 +53,23 @@ def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
 
 
-def _solid_png(color: tuple[int, int, int], size: tuple[int, int] = (32, 24)) -> bytes:
-    from PIL import Image
+def _png_chunk(tag: bytes, data: bytes) -> bytes:
+    crc = zlib.crc32(tag + data) & 0xFFFFFFFF
+    return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", crc)
 
-    buf = io.BytesIO()
-    Image.new("RGB", size, color).save(buf, format="PNG")
-    return buf.getvalue()
+
+def _solid_png(color: tuple[int, int, int], size: tuple[int, int] = (32, 24)) -> bytes:
+    """Build a valid RGB PNG with stdlib only (keeps tests Pillow-independent)."""
+    width, height = size
+    row = b"\x00" + bytes(color) * width
+    raw = row * height
+    header = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + _png_chunk(b"IHDR", header)
+        + _png_chunk(b"IDAT", zlib.compress(raw, 9))
+        + _png_chunk(b"IEND", b"")
+    )
 
 
 class _FakeOcrEngine(OcrEngine):
@@ -584,7 +597,10 @@ class TestScreenStateVerifier:
         changed, score, method = compute_frame_diff(a, c)
         assert changed is True
         assert score == pytest.approx(1.0)
-        assert method == "pixel_mae"
+        if importlib.util.find_spec("PIL") is not None:
+            assert method == "pixel_mae"
+        else:
+            assert method == "byte_hash"
 
         fb_a = ScreenshotFrame(png_bytes=b"mock-a")
         fb_b = ScreenshotFrame(png_bytes=b"mock-b")
@@ -778,39 +794,180 @@ class TestScreenStateVerifier:
                 ]
             )
         )
-        stats_on = replay_plan(
-            plan,
-            err_backend,
-            persona=persona,
-            speed=0,
-            state_verifier=err_verifier,
-            verify_screen_transitions=True,
-            abort_on_state_error=False,
-        )
-        assert len(stats_on.errors) == 1
-        assert "error_banner" in stats_on.errors[0]
+        with pytest.raises(ScreenStateTransitionError, match="error_banner"):
+            replay_plan(
+                plan,
+                err_backend,
+                persona=persona,
+                speed=0,
+                state_verifier=err_verifier,
+                verify_screen_transitions=True,
+            )
+        assert len(err_backend.stats.errors) == 1
+        assert "error_banner" in err_backend.stats.errors[0]
+        # Blocked before the MARK boundary was reached (no third capture).
+        assert err_backend.screenshot_calls == 2
 
-        # Default abort_on_state_error=True raises ScreenStateTransitionError.
-        abort_backend = _MockDesktopBackend(
+        # Opt-out of fail-closed behaviour records the error and continues.
+        soft_backend = _MockDesktopBackend(
             screenshots=[
                 {"png_base64": _b64(b"before")},
                 {"png_base64": _b64(b"after1")},
+                {"png_base64": _b64(b"after2")},
             ]
         )
-        abort_verifier = ScreenStateVerifier(
+        soft_verifier = ScreenStateVerifier(
             ocr_engine=_FakeOcrEngine(
                 [
                     _ocr_result(("Inbox", [])),
                     _ocr_result(("Unable to connect to server", [])),
+                    _ocr_result(("Inbox Ready", [])),
                 ]
             )
         )
-        with pytest.raises(ScreenStateTransitionError, match="error_banner"):
+        stats_soft = replay_plan(
+            plan,
+            soft_backend,
+            persona=persona,
+            speed=0,
+            state_verifier=soft_verifier,
+            verify_screen_transitions=True,
+            abort_on_state_error=False,
+        )
+        assert len(stats_soft.errors) == 1
+        assert "error_banner" in stats_soft.errors[0]
+        assert soft_backend.screenshot_calls >= 3
+
+    def test_mark_require_change_does_not_silently_pass(self, persona: Persona) -> None:
+        now = datetime(2026, 3, 4, 9, 0, tzinfo=timezone.utc)
+        plan = RunPlan(
+            run_id="run-mark",
+            persona_id=persona.persona_id,
+            started_at=now,
+            finished_at=now,
+            inputs=(InputEvent(t_ms=0, kind=InputKind.MARK, label="barrier"),),
+            events=(),
+            seed=1,
+        )
+        same = _solid_png((10, 20, 30))
+
+        class _StrictVerifier:
+            def __init__(self) -> None:
+                self.inner = ScreenStateVerifier()
+                self.expectation = TransitionExpectation(require_change=True, timeout_s=0.0)
+
+            def capture_frame(self, backend: ActuationBackend) -> Any:
+                return self.inner.capture_frame(backend)
+
+            def verify_transition(
+                self,
+                backend: ActuationBackend,
+                *,
+                before_frame: Any = None,
+            ) -> Any:
+                return self.inner.verify_transition(
+                    backend, self.expectation, before_frame=before_frame
+                )
+
+        backend = _MockDesktopBackend(
+            screenshots=[{"png_base64": _b64(same)}, {"png_base64": _b64(same)}]
+        )
+        with pytest.raises(ScreenStateTransitionError, match="no_change"):
             replay_plan(
                 plan,
-                abort_backend,
+                backend,
                 persona=persona,
                 speed=0,
-                state_verifier=abort_verifier,
+                state_verifier=_StrictVerifier(),
                 verify_screen_transitions=True,
             )
+        assert backend.screenshot_calls == 2
+
+    def test_perception_failures_are_contained(self) -> None:
+        class _ExplodingOcrEngine(OcrEngine):
+            name = "exploding"
+
+            def recognize(self, png_bytes: bytes) -> OcrResult:
+                raise RuntimeError("ocr binary missing")
+
+        class _ExplodingVision(VisionEndpointClient):
+            def __init__(self) -> None:
+                super().__init__(
+                    VisionEndpointConfig(url="http://127.0.0.1:9/v1/chat/completions")
+                )
+
+            def inspect_state(self, png_bytes: bytes, **kwargs: Any) -> Any:
+                raise TimeoutError("vision endpoint timed out")
+
+        class _ExplodingCaptureBackend(DryRunBackend):
+            def execute(self, op: str, **args: Any) -> dict[str, Any]:
+                if op == "screenshot":
+                    raise OSError("desktop locked")
+                return super().execute(op, **args)
+
+        shot = {"png_base64": _b64(b"png")}
+        backend = _MockDesktopBackend(screenshots=[shot])
+
+        ocr_res = ScreenStateVerifier(ocr_engine=_ExplodingOcrEngine()).verify_transition(
+            backend, TransitionExpectation(timeout_s=0.0)
+        )
+        assert ocr_res.ok is False
+        assert ocr_res.status == "perception_error"
+        assert "OCR failed" in ocr_res.message
+
+        baseline_res = ScreenStateVerifier(
+            ocr_engine=_ExplodingOcrEngine()
+        ).verify_transition(
+            backend,
+            TransitionExpectation(timeout_s=0.0),
+            before_frame=ScreenshotFrame(png_bytes=b"before", width=32, height=24),
+        )
+        assert baseline_res.ok is False
+        assert baseline_res.status == "perception_error"
+        assert "baseline OCR failed" in baseline_res.message
+
+        vision_res = ScreenStateVerifier(vision_client=_ExplodingVision()).verify_transition(
+            backend, TransitionExpectation(timeout_s=0.0)
+        )
+        assert vision_res.ok is False
+        assert vision_res.status == "perception_error"
+        assert "vision endpoint failed" in vision_res.message
+
+        capture_res = ScreenStateVerifier().verify_transition(
+            _ExplodingCaptureBackend(), TransitionExpectation(timeout_s=0.0)
+        )
+        assert capture_res.ok is False
+        assert capture_res.status == "capture_unavailable"
+        assert "screenshot capture failed" in capture_res.message
+
+
+def test_grounding_resolver_contains_perception_failures(persona: Persona) -> None:
+    class _BrokenBackend(DryRunBackend):
+        def execute(self, op: str, **args: Any) -> dict[str, Any]:
+            if op in {"ui_find", "screenshot"}:
+                raise OSError("desktop unavailable")
+            return super().execute(op, **args)
+
+    class _BrokenOcr(OcrEngine):
+        name = "broken"
+
+        def recognize(self, png_bytes: bytes) -> OcrResult:
+            raise RuntimeError("ocr crashed")
+
+    class _BrokenVision(VisionEndpointClient):
+        def __init__(self) -> None:
+            super().__init__(VisionEndpointConfig(url="http://127.0.0.1:9/x"))
+
+        def locate(self, png_bytes: bytes, description: str, **kwargs: Any) -> Any:
+            raise TimeoutError("vision down")
+
+    backend = _BrokenBackend()
+    resolver = GroundingResolver(ocr_engine=_BrokenOcr(), vision_client=_BrokenVision())
+    spec = TargetSpec(name="Approve", label="Approve")
+    assert resolver.resolve(backend, spec) is None
+    assert resolver.wait_for_target(backend, spec, timeout_s=0.0) is None
+
+    controller = GroundedPointerController(persona=persona, resolver=resolver)
+    result = controller.click_target(backend, spec)
+    assert result.ok is False
+    assert "target could not be resolved" in result.error

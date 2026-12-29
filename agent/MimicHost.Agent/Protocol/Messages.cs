@@ -6,16 +6,9 @@ namespace MimicHost.Agent.Protocol;
 /// <summary>One request from the Python core.</summary>
 public sealed class AgentRequest
 {
-    private Dictionary<string, JsonElement> _args = new();
-
     [JsonPropertyName("id")] public long Id { get; set; }
     [JsonPropertyName("op")] public string Op { get; set; } = "";
-    [JsonPropertyName("args")]
-    public Dictionary<string, JsonElement> Args
-    {
-        get => _args;
-        set => _args = value ?? new();
-    }
+    [JsonPropertyName("args")] public Dictionary<string, JsonElement> Args { get; set; } = new();
 }
 
 /// <summary>One reply.  Every request gets exactly one.</summary>
