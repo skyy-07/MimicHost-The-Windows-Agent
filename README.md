@@ -194,6 +194,13 @@ rejected, or structurally invalid templates. Live replay still requires
 JSONL command log by passing `session_trace=<path>` (and optionally wiring
 `GroundingResolver(on_resolved=recording.record_perception)`).
 
+> [!WARNING]
+> `RecordingBackend` session traces contain raw typed text, window titles, and
+> UIA/OCR labels by default (unless `--redact-text` is used when mining, which
+> only redacts typed text in mined workflow templates). Store and handle session
+> traces under the same authorisation and privacy rules as screenshots — see
+> [docs/RESPONSIBLE_USE.md](docs/RESPONSIBLE_USE.md).
+
 ## Scoring
 
 Every feature is compared with two non-parametric statistics:

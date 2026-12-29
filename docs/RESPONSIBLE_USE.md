@@ -125,6 +125,17 @@ explicitly authorises that transfer; prefer a local model endpoint on
 third-party service.  Screenshot upload is a data egress path just like any
 other network transfer and must be covered by your rules of engagement.
 
+### Session traces and workflow mining
+
+`RecordingBackend` session traces record raw typed text, window titles, and
+UIA/OCR target labels by default. Passing `--redact-text` to `mimichost mine`
+replaces typed text in the exported mined workflow templates, but raw session
+traces still retain everything observed during capture. Treat session traces
+(and any unredacted mined JSON artifacts) under the same authorisation,
+retention, and privacy rules as screenshots: keep them inside the
+range/engagement boundary, never commit real session captures to shared or
+public repositories, and delete them when no longer needed.
+
 ## Detection and disclosure
 
 If you are evaluating a defence product, tell the vendor or the defending team

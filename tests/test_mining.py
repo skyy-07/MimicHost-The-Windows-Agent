@@ -335,14 +335,103 @@ class TestApprovalGateAndReplay:
         save_mined_artifacts(bundle, out_dir)
         update_artifact_approval(out_dir, status="approved", reviewer="bob")
 
-        # Inject a dangling edge into manifest.json.
-        manifest_path = out_dir / "manifest.json"
-        data = json.loads(manifest_path.read_text(encoding="utf-8"))
-        data["workflows"][0]["template"]["nodes"][0]["transitions"]["does_not_exist"] = 1.0
-        manifest_path.write_text(json.dumps(data), encoding="utf-8")
+        # Inject a dangling edge into the source-of-truth workflow file.
+        tid = bundle.workflows[0].template.template_id
+        wf_path = out_dir / "workflows" / f"{tid}.json"
+        data = json.loads(wf_path.read_text(encoding="utf-8"))
+        data["template"]["nodes"][0]["transitions"]["does_not_exist"] = 1.0
+        wf_path.write_text(json.dumps(data), encoding="utf-8")
 
         with pytest.raises(ArtifactValidationError, match="dangling edge"):
             load_mined_catalog(out_dir)
+
+    def test_manual_edits_preserved_through_approve_and_load(self, tmp_path: Path) -> None:
+        trace = load_session_trace(FIXTURE)
+        bundle = mine_session(trace)
+        out_dir = tmp_path / "mined"
+        save_mined_artifacts(bundle, out_dir)
+
+        tid = bundle.workflows[0].template.template_id
+        wf_path = out_dir / "workflows" / f"{tid}.json"
+        ui_map_path = out_dir / "ui_map.json"
+
+        # Manually edit workflow name and a UI region coordinate/label.
+        wf_data = json.loads(wf_path.read_text(encoding="utf-8"))
+        wf_data["template"]["name"] = "Reviewed Invoice Posting"
+        wf_path.write_text(json.dumps(wf_data, indent=2), encoding="utf-8")
+
+        ui_data = json.loads(ui_map_path.read_text(encoding="utf-8"))
+        ui_data["apps"]["browser"]["search_box"]["cx"] = 0.42
+        ui_data["apps"]["browser"]["search_box"]["label"] = "PO Search Field"
+        ui_map_path.write_text(json.dumps(ui_data, indent=2), encoding="utf-8")
+
+        # Reconciled load sees manual edits before approval.
+        reconciled = load_mined_bundle(out_dir)
+        assert reconciled.workflows[0].template.name == "Reviewed Invoice Posting"
+        assert reconciled.ui_map.apps["browser"]["search_box"].cx == pytest.approx(0.42)
+        assert reconciled.ui_map.apps["browser"]["search_box"].label == "PO Search Field"
+
+        # Approving the bundle preserves edits and syncs manifest.json.
+        update_artifact_approval(out_dir, status="approved", reviewer="alice")
+        manifest_data = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest_data["workflows"][0]["template"]["name"] == "Reviewed Invoice Posting"
+        assert manifest_data["ui_map"]["apps"]["browser"]["search_box"]["cx"] == pytest.approx(0.42)
+
+        catalog = load_mined_catalog(out_dir)
+        assert catalog.templates[0].name == "Reviewed Invoice Posting"
+        assert catalog.ui_map[AppKind.BROWSER]["search_box"].cx == pytest.approx(0.42)
+        assert catalog.ui_map[AppKind.BROWSER]["search_box"].label == "PO Search Field"
+
+    def test_mismatched_manifest_and_workflow_files_fail_validation(self, tmp_path: Path) -> None:
+        trace = load_session_trace(FIXTURE)
+        bundle = mine_session(trace)
+        out_dir = tmp_path / "mined"
+        save_mined_artifacts(bundle, out_dir)
+
+        tid = bundle.workflows[0].template.template_id
+        extra_path = out_dir / "workflows" / "extra_workflow.json"
+        wf_data = json.loads((out_dir / "workflows" / f"{tid}.json").read_text(encoding="utf-8"))
+        wf_data["template"]["template_id"] = "extra_workflow"
+        extra_path.write_text(json.dumps(wf_data), encoding="utf-8")
+
+        with pytest.raises(ArtifactValidationError, match="do not match"):
+            load_mined_bundle(out_dir)
+
+        # Filename stem mismatch also fails.
+        extra_path.unlink()
+        wf_path = out_dir / "workflows" / f"{tid}.json"
+        bad_stem_data = json.loads(wf_path.read_text(encoding="utf-8"))
+        bad_stem_data["template"]["template_id"] = "renamed_id"
+        wf_path.write_text(json.dumps(bad_stem_data), encoding="utf-8")
+
+        with pytest.raises(ArtifactValidationError, match="does not match template_id"):
+            load_mined_bundle(out_dir)
+
+    def test_template_approval_does_not_approve_ui_map(self, tmp_path: Path) -> None:
+        trace = load_session_trace(FIXTURE)
+        bundle = mine_session(trace)
+        out_dir = tmp_path / "mined"
+        save_mined_artifacts(bundle, out_dir)
+
+        tid = bundle.workflows[0].template.template_id
+        updated = update_artifact_approval(
+            out_dir, status="approved", reviewer="alice", template_id=tid
+        )
+        assert updated.workflows[0].approval.is_approved  # type: ignore[union-attr]
+        assert updated.ui_map.approval.status == "draft"  # type: ignore[union-attr]
+        assert updated.approval.status == "draft"
+
+        # Loading still fails until ui_map.json is explicitly approved.
+        with pytest.raises(ApprovalRequiredError, match="UI map is not approved"):
+            load_mined_catalog(out_dir)
+
+        # Direct ui_map.json approval completes the bundle.
+        update_artifact_approval(out_dir / "ui_map.json", status="approved", reviewer="alice")
+        reconciled = load_mined_bundle(out_dir)
+        assert reconciled.ui_map.approval.is_approved
+        assert reconciled.approval.is_approved
+        catalog = load_mined_catalog(out_dir)
+        assert catalog.templates[0].template_id == tid
 
 
 class TestMiningCli:
@@ -412,3 +501,75 @@ class TestMiningCli:
             ["run-mined", "--artifacts", str(out_dir), "--live", "--out", str(plan_path)],
         )
         assert res_live.exit_code == 2
+
+    def test_cli_per_file_workflow_and_ui_map_approval_flow(self, tmp_path: Path) -> None:
+        runner = CliRunner()
+        out_dir = tmp_path / "artifacts"
+        plan_path = tmp_path / "plan.json"
+
+        assert runner.invoke(app, ["mine", "--trace", str(FIXTURE), "--out-dir", str(out_dir)]).exit_code == 0
+        bundle = load_mined_bundle(out_dir)
+        tid = bundle.workflows[0].template.template_id
+        wf_path = out_dir / "workflows" / f"{tid}.json"
+        ui_map_path = out_dir / "ui_map.json"
+
+        # Inspect ui_map.json directly.
+        res_ui_inspect = runner.invoke(app, ["review-mined", "--path", str(ui_map_path)])
+        assert res_ui_inspect.exit_code == 0, res_ui_inspect.output
+        assert "UI map artifact" in res_ui_inspect.output
+        assert "Next step:" in res_ui_inspect.output
+
+        # Approve only the workflow file; manifest reconciles, ui_map stays draft.
+        res_wf = runner.invoke(
+            app,
+            ["review-mined", "--path", str(wf_path), "--approve", "--reviewer", "qa"],
+        )
+        assert res_wf.exit_code == 0, res_wf.output
+        assert "ui_map.json (draft)" in res_wf.output
+        assert f"review-mined --path {ui_map_path} --approve" in "".join(res_wf.output.splitlines())
+        manifest_after_wf = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest_after_wf["workflows"][0]["approval"]["status"] == "approved"
+        assert manifest_after_wf["ui_map"]["approval"]["status"] == "draft"
+        assert manifest_after_wf["approval"]["status"] == "draft"
+
+        # run-mined refuses until ui_map.json is approved.
+        res_blocked = runner.invoke(
+            app, ["run-mined", "--artifacts", str(out_dir), "--out", str(plan_path)]
+        )
+        assert res_blocked.exit_code == 2
+
+        # Approve ui_map.json directly; bundle becomes fully approved and runnable.
+        res_ui_approve = runner.invoke(
+            app,
+            ["review-mined", "--path", str(ui_map_path), "--approve", "--reviewer", "qa"],
+        )
+        assert res_ui_approve.exit_code == 0, res_ui_approve.output
+        assert f"run-mined --artifacts {out_dir}" in "".join(res_ui_approve.output.splitlines())
+        manifest_after_ui = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest_after_ui["ui_map"]["approval"]["status"] == "approved"
+        assert manifest_after_ui["approval"]["status"] == "approved"
+
+        res_run = runner.invoke(
+            app,
+            ["run-mined", "--artifacts", str(out_dir), "--hours", "0.05", "--out", str(plan_path)],
+        )
+        assert res_run.exit_code == 0, res_run.output
+        assert plan_path.exists()
+
+        # Rejecting ui_map.json flips bundle status away from approved.
+        res_ui_reject = runner.invoke(
+            app,
+            ["review-mined", "--path", str(ui_map_path), "--reject", "--reviewer", "qa"],
+        )
+        assert res_ui_reject.exit_code == 0, res_ui_reject.output
+        assert "rejected" in res_ui_reject.output
+        manifest_after_rej = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+        assert manifest_after_rej["ui_map"]["approval"]["status"] == "rejected"
+        assert manifest_after_rej["approval"]["status"] == "rejected"
+
+        # --template is rejected on ui_map.json.
+        res_bad_flag = runner.invoke(
+            app,
+            ["review-mined", "--path", str(ui_map_path), "--template", tid, "--approve"],
+        )
+        assert res_bad_flag.exit_code == 2

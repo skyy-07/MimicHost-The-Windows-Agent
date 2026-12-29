@@ -25,15 +25,18 @@ from mimichost.mining import (
     ApprovalStatus,
     ArtifactValidationError,
     MinedBundle,
+    MinedUiMap,
     MinedWorkflowArtifact,
     MiningConfig,
     load_mined_bundle,
     load_session_traces,
+    load_ui_map_artifact,
     load_workflow_artifact,
     mine_traces,
     save_mined_artifacts,
     update_artifact_approval,
 )
+from mimichost.mining.artifacts import _detect_artifact_kind
 from mimichost.models import Persona
 from mimichost.office import (
     OfficeTaskRunner,
@@ -553,7 +556,49 @@ def run_job(
         raise typer.Exit(code=1)
 
 
-def _print_mined_summary(bundle: MinedBundle) -> None:
+def _style_status(status: str) -> str:
+    if status == "approved":
+        return f"[green]{status}[/green]"
+    if status == "rejected":
+        return f"[red]{status}[/red]"
+    return f"[yellow]{status}[/yellow]"
+
+
+def _print_bundle_next_steps(bundle: MinedBundle, bundle_dir: Path) -> None:
+    approved_wfs = [wf.template.template_id for wf in bundle.workflows if wf.approval.is_approved]
+    pending_wfs = [
+        f"{wf.template.template_id} ({wf.approval.status})"
+        for wf in bundle.workflows
+        if not wf.approval.is_approved
+    ]
+    ui_needed = bool(bundle.ui_map.apps)
+    ui_approved = (not ui_needed) or bundle.ui_map.approval.is_approved
+
+    if approved_wfs or (ui_needed and ui_approved):
+        parts: list[str] = list(approved_wfs)
+        if ui_needed and ui_approved:
+            parts.append("ui_map.json")
+        console.print(f"Approved: [green]{', '.join(parts)}[/green]")
+
+    unapproved_parts: list[str] = list(pending_wfs)
+    if ui_needed and not ui_approved:
+        unapproved_parts.append(f"ui_map.json ({bundle.ui_map.approval.status})")
+
+    if unapproved_parts:
+        console.print(f"Pending: [yellow]{', '.join(unapproved_parts)}[/yellow]")
+        if ui_needed and not ui_approved and not pending_wfs:
+            cmd = f"mimichost review-mined --path {bundle_dir / 'ui_map.json'} --approve"
+        elif ui_needed and ui_approved and len(pending_wfs) == 1:
+            tid = next(wf.template.template_id for wf in bundle.workflows if not wf.approval.is_approved)
+            cmd = f"mimichost review-mined --path {bundle_dir} --template {tid} --approve"
+        else:
+            cmd = f"mimichost review-mined --path {bundle_dir} --approve"
+        console.print(f"Next step: [bold]{cmd}[/bold]", soft_wrap=True)
+    else:
+        console.print(f"Next step: [bold]mimichost run-mined --artifacts {bundle_dir}[/bold]", soft_wrap=True)
+
+
+def _print_mined_summary(bundle: MinedBundle, bundle_dir: Path | None = None) -> None:
     table = Table(title=f"Mined bundle — {bundle.bundle_id}", show_header=True)
     for col, just in (
         ("Template ID", "left"),
@@ -567,14 +612,6 @@ def _print_mined_summary(bundle: MinedBundle) -> None:
         table.add_column(col, justify=just)  # type: ignore[arg-type]
     for wf in bundle.workflows:
         apps = ", ".join(wf.stats.get("apps", []))
-        status = wf.approval.status
-        styled = (
-            f"[green]{status}[/green]"
-            if status == "approved"
-            else f"[red]{status}[/red]"
-            if status == "rejected"
-            else f"[yellow]{status}[/yellow]"
-        )
         table.add_row(
             wf.template.template_id,
             apps or "—",
@@ -582,13 +619,28 @@ def _print_mined_summary(bundle: MinedBundle) -> None:
             str(len(wf.detected_loops)),
             str(wf.support),
             f"{wf.confidence:.2f}",
-            styled,
+            _style_status(wf.approval.status),
         )
     console.print(table)
     console.print(
         f"UI map: {bundle.ui_map.total_targets()} target(s) · "
-        f"approval status: [bold]{bundle.ui_map.approval.status}[/bold]"
+        f"approval status: {_style_status(bundle.ui_map.approval.status)}"
     )
+    if bundle_dir is not None:
+        _print_bundle_next_steps(bundle, bundle_dir)
+
+
+def _print_ui_map_table(ui_map: MinedUiMap, path: Path) -> None:
+    table = Table(title=f"UI map artifact — {path.name}")
+    table.add_column("metric")
+    table.add_column("value", justify="right")
+    table.add_row("apps", ", ".join(sorted(ui_map.apps)) or "—")
+    table.add_row("targets", str(ui_map.total_targets()))
+    table.add_row("status", ui_map.approval.status)
+    table.add_row("reviewer", ui_map.approval.reviewer or "—")
+    if ui_map.approval.notes:
+        table.add_row("notes", ui_map.approval.notes)
+    console.print(table)
 
 
 @app.command()
@@ -623,16 +675,18 @@ def mine(
         raise typer.Exit(code=2) from exc
 
     manifest = save_mined_artifacts(bundle, out_dir)
-    _print_mined_summary(bundle)
-    console.print(
-        f"Artifacts written to [bold]{manifest}[/bold] (status: [yellow]draft[/yellow] — "
-        "review and approve with [bold]mimichost review-mined --approve[/bold])."
-    )
+    _print_mined_summary(bundle, out_dir)
+    console.print(f"Artifacts written to [bold]{manifest}[/bold] (status: [yellow]draft[/yellow]).")
 
 
 @app.command("review-mined")
 def review_mined(
-    path: Path = typer.Option(..., "--path", exists=True, help="Mined bundle directory, manifest.json, or workflow JSON."),
+    path: Path = typer.Option(
+        ...,
+        "--path",
+        exists=True,
+        help="Mined bundle directory, manifest.json, ui_map.json, or workflow JSON.",
+    ),
     template_id: str | None = typer.Option(None, "--template", help="Apply decision to one workflow template id."),
     approve: bool = typer.Option(False, "--approve", help="Mark artifact(s) as approved for execution."),
     reject: bool = typer.Option(False, "--reject", help="Mark artifact(s) as rejected."),
@@ -642,6 +696,8 @@ def review_mined(
     """Inspect, approve, or reject mined workflow and UI target map artifacts."""
     if approve and reject:
         raise typer.BadParameter("specify at most one of --approve or --reject")
+
+    kind = _detect_artifact_kind(path)
 
     if approve or reject:
         status: ApprovalStatus = "approved" if approve else "rejected"
@@ -658,16 +714,43 @@ def review_mined(
         except ArtifactValidationError as exc:
             console.print(Panel(str(exc), title="Validation failed", border_style="red"))
             raise typer.Exit(code=2) from exc
+        if isinstance(updated, MinedUiMap):
+            console.print(
+                f"UI map [bold]{path.name}[/bold] marked {_style_status(updated.approval.status)}."
+            )
+            manifest = path.parent / "manifest.json"
+            if path.name == "ui_map.json" and manifest.is_file():
+                _print_bundle_next_steps(load_mined_bundle(manifest), path.parent)
+            return
         if isinstance(updated, MinedWorkflowArtifact):
             console.print(
                 f"Workflow [bold]{updated.template.template_id}[/bold] marked "
-                f"[bold]{updated.approval.status}[/bold]."
+                f"{_style_status(updated.approval.status)}."
             )
+            wf_manifest = path.parent.parent / "manifest.json" if path.parent.name == "workflows" else None
+            if wf_manifest is not None and wf_manifest.is_file():
+                _print_bundle_next_steps(load_mined_bundle(wf_manifest), path.parent.parent)
+            elif updated.approval.is_approved:
+                console.print(f"Next step: [bold]mimichost run-mined --artifacts {path}[/bold]")
             return
-        _print_mined_summary(updated)
+        bundle_dir = path if path.is_dir() else path.parent
+        _print_mined_summary(updated, bundle_dir)
         return
 
-    if path.is_file() and path.name != "manifest.json":
+    if kind == "ui_map":
+        try:
+            ui_map = load_ui_map_artifact(path)
+        except ArtifactValidationError as exc:
+            raise typer.BadParameter(str(exc)) from exc
+        _print_ui_map_table(ui_map, path)
+        manifest = path.parent / "manifest.json"
+        if path.name == "ui_map.json" and manifest.is_file():
+            _print_bundle_next_steps(load_mined_bundle(manifest), path.parent)
+        elif not ui_map.approval.is_approved:
+            console.print(f"Next step: [bold]mimichost review-mined --path {path} --approve[/bold]")
+        return
+
+    if kind == "workflow":
         try:
             wf = load_workflow_artifact(path)
         except ArtifactValidationError as exc:
@@ -683,13 +766,20 @@ def review_mined(
         table.add_row("status", wf.approval.status)
         table.add_row("reviewer", wf.approval.reviewer or "—")
         console.print(table)
+        wf_manifest = path.parent.parent / "manifest.json" if path.parent.name == "workflows" else None
+        if wf_manifest is not None and wf_manifest.is_file():
+            _print_bundle_next_steps(load_mined_bundle(wf_manifest), path.parent.parent)
+        elif not wf.approval.is_approved:
+            console.print(f"Next step: [bold]mimichost review-mined --path {path} --approve[/bold]")
+        else:
+            console.print(f"Next step: [bold]mimichost run-mined --artifacts {path}[/bold]")
         return
 
     try:
         bundle = load_mined_bundle(path)
     except ArtifactValidationError as exc:
         raise typer.BadParameter(str(exc)) from exc
-    _print_mined_summary(bundle)
+    _print_mined_summary(bundle, path if path.is_dir() else path.parent)
 
 
 @app.command("run-mined")

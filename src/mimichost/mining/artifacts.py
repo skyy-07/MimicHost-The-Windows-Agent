@@ -335,8 +335,112 @@ def load_ui_map_artifact(path: str | Path) -> MinedUiMap:
         raise ArtifactValidationError(f"invalid UI map artifact {src}: {exc}") from exc
 
 
+def _detect_artifact_kind(path: Path) -> Literal["bundle", "ui_map", "workflow"]:
+    """Determine whether ``path`` refers to a bundle, a UI map, or a single workflow."""
+    if path.is_dir() or path.name == "manifest.json":
+        return "bundle"
+    if path.name == "ui_map.json":
+        return "ui_map"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8-sig"))
+    except (OSError, json.JSONDecodeError):
+        return "workflow"
+    if isinstance(payload, dict):
+        if "apps" in payload and "template" not in payload and "workflows" not in payload:
+            return "ui_map"
+        if "workflows" in payload and "bundle_id" in payload:
+            return "bundle"
+    return "workflow"
+
+
+def _derive_bundle_approval(
+    workflows: tuple[MinedWorkflowArtifact, ...],
+    ui_map: MinedUiMap,
+    current: ApprovalRecord,
+    *,
+    latest_record: ApprovalRecord | None = None,
+) -> ApprovalRecord:
+    """Compute a consistent bundle-level approval record from component files."""
+    all_workflows_approved = bool(workflows) and all(wf.approval.is_approved for wf in workflows)
+    ui_map_approved = (not ui_map.apps) or ui_map.approval.is_approved
+    if all_workflows_approved and ui_map_approved:
+        if latest_record is not None and latest_record.is_approved:
+            return latest_record
+        return current if current.is_approved else ApprovalRecord(status="approved")
+    any_rejected = ui_map.approval.status == "rejected" or any(
+        wf.approval.status == "rejected" for wf in workflows
+    )
+    if any_rejected:
+        if current.status == "rejected":
+            return current
+        if latest_record is not None and latest_record.status == "rejected":
+            return latest_record
+        return ApprovalRecord(status="rejected")
+    if current.is_approved:
+        return ApprovalRecord(status="draft")
+    return current
+
+
+def _reconcile_bundle_files(bundle: MinedBundle, bundle_dir: Path) -> MinedBundle:
+    """Overlay on-disk ``ui_map.json`` and ``workflows/*.json`` onto ``bundle``."""
+    ui_map = bundle.ui_map
+    ui_map_path = bundle_dir / "ui_map.json"
+    if ui_map_path.is_file():
+        ui_map = load_ui_map_artifact(ui_map_path)
+
+    workflows = bundle.workflows
+    wf_dir = bundle_dir / "workflows"
+    if wf_dir.is_dir():
+        wf_files = sorted(wf_dir.glob("*.json"))
+        if wf_files:
+            loaded_by_id: dict[str, MinedWorkflowArtifact] = {}
+            for wf_path in wf_files:
+                wf = load_workflow_artifact(wf_path)
+                tid = wf.template.template_id
+                if wf_path.stem != tid:
+                    raise ArtifactValidationError(
+                        f"workflow filename {wf_path.name!r} does not match template_id {tid!r}"
+                    )
+                if tid in loaded_by_id:
+                    raise ArtifactValidationError(
+                        f"duplicate workflow template_id {tid!r} in {wf_dir}"
+                    )
+                loaded_by_id[tid] = wf
+
+            manifest_ids = [wf.template.template_id for wf in bundle.workflows]
+            manifest_id_set = set(manifest_ids)
+            file_id_set = set(loaded_by_id)
+            if file_id_set != manifest_id_set:
+                missing = sorted(manifest_id_set - file_id_set)
+                unexpected = sorted(file_id_set - manifest_id_set)
+                details: list[str] = []
+                if missing:
+                    details.append(f"missing workflow file(s): {', '.join(missing)}")
+                if unexpected:
+                    details.append(f"unexpected workflow file(s): {', '.join(unexpected)}")
+                raise ArtifactValidationError(
+                    f"manifest.json and workflows/ template IDs do not match ({'; '.join(details)})"
+                )
+            workflows = tuple(loaded_by_id[tid] for tid in manifest_ids)
+
+    approval = _derive_bundle_approval(workflows, ui_map, bundle.approval)
+    return bundle.model_copy(
+        update={
+            "workflows": workflows,
+            "ui_map": ui_map,
+            "approval": approval,
+        }
+    )
+
+
 def load_mined_bundle(path: str | Path) -> MinedBundle:
-    """Load a :class:`MinedBundle` from a bundle directory or ``manifest.json`` file."""
+    """Load a :class:`MinedBundle`, treating sibling JSON files as source of truth.
+
+    When ``ui_map.json`` and/or ``workflows/*.json`` exist alongside
+    ``manifest.json``, those separate reviewable files are loaded and
+    reconciled against ``manifest.json`` so manual edits are never silently
+    ignored or overwritten.
+    """
     src = Path(path)
     manifest = src / "manifest.json" if src.is_dir() else src
     if not manifest.exists():
@@ -349,7 +453,13 @@ def load_mined_bundle(path: str | Path) -> MinedBundle:
         bundle = MinedBundle.model_validate(payload)
     except Exception as exc:
         raise ArtifactValidationError(f"invalid mined bundle {manifest}: {exc}") from exc
-    return bundle
+    return _reconcile_bundle_files(bundle, manifest.parent)
+
+
+def _write_manifest(bundle: MinedBundle, bundle_dir: Path) -> Path:
+    manifest_path = bundle_dir / "manifest.json"
+    manifest_path.write_text(bundle.model_dump_json(indent=2), encoding="utf-8")
+    return manifest_path
 
 
 def update_artifact_approval(
@@ -360,12 +470,18 @@ def update_artifact_approval(
     reviewed_at: str | None = None,
     notes: str = "",
     template_id: str | None = None,
-) -> MinedBundle | MinedWorkflowArtifact:
-    """Update the review/approval status of a bundle directory, manifest, or workflow file.
+) -> MinedBundle | MinedWorkflowArtifact | MinedUiMap:
+    """Update the review/approval status of a bundle, UI map, or workflow file.
 
-    When updating a bundle directory (or ``manifest.json``), approving all
-    workflows updates both the bundle's ``manifest.json``, ``ui_map.json``, and
-    each selected ``workflows/<id>.json`` file consistently.
+    * Whole bundle (``template_id=None``): updates every workflow, ``ui_map.json``,
+      and ``manifest.json`` from the reconciled on-disk files.
+    * Single ``--template <id>`` on a bundle: updates only that workflow file and
+      reconciles ``manifest.json`` without modifying ``ui_map.json`` or other
+      workflows.
+    * Single ``workflows/<id>.json`` file: updates that file and reconciles its
+      sibling bundle ``manifest.json`` when present.
+    * Single ``ui_map.json`` file: updates that file and reconciles its sibling
+      bundle ``manifest.json`` when present.
     """
     src = Path(path)
     record = ApprovalRecord(
@@ -374,9 +490,65 @@ def update_artifact_approval(
         reviewed_at=reviewed_at,
         notes=notes,
     )
+    kind = _detect_artifact_kind(src)
 
-    if src.is_file() and src.name != "manifest.json":
+    if kind == "ui_map":
+        if template_id is not None:
+            raise ArtifactValidationError("--template cannot be used when reviewing ui_map.json")
+        ui_map = load_ui_map_artifact(src)
+        validate_ui_map(ui_map)
+        updated_map = ui_map.model_copy(update={"approval": record})
+        src.write_text(updated_map.model_dump_json(indent=2), encoding="utf-8")
+        manifest_path = src.parent / "manifest.json"
+        if src.name == "ui_map.json" and manifest_path.is_file():
+            bundle = load_mined_bundle(manifest_path)
+            bundle_approval = _derive_bundle_approval(
+                bundle.workflows,
+                updated_map,
+                bundle.approval,
+                latest_record=record,
+            )
+            reconciled = bundle.model_copy(
+                update={"ui_map": updated_map, "approval": bundle_approval}
+            )
+            _write_manifest(reconciled, src.parent)
+        return updated_map
+
+    if kind == "workflow":
+        if template_id is not None:
+            raise ArtifactValidationError(
+                "--template cannot be used when reviewing a single workflow file"
+            )
         wf = load_workflow_artifact(src)
+        bundle_dir = src.parent.parent if src.parent.name == "workflows" else None
+        wf_manifest = bundle_dir / "manifest.json" if bundle_dir is not None else None
+        if bundle_dir is not None and wf_manifest is not None and wf_manifest.is_file():
+            bundle = load_mined_bundle(wf_manifest)
+            known_ids = {item.template.template_id for item in bundle.workflows}
+            if wf.template.template_id not in known_ids:
+                known = ", ".join(sorted(known_ids))
+                raise ArtifactValidationError(
+                    f"workflow {wf.template.template_id!r} not in bundle manifest (available: {known})"
+                )
+            validate_ui_map(bundle.ui_map)
+            validate_workflow_artifact(wf, ui_map=bundle.ui_map)
+            updated_wf = wf.model_copy(update={"approval": record})
+            src.write_text(updated_wf.model_dump_json(indent=2), encoding="utf-8")
+            new_workflows = tuple(
+                updated_wf if item.template.template_id == updated_wf.template.template_id else item
+                for item in bundle.workflows
+            )
+            bundle_approval = _derive_bundle_approval(
+                new_workflows,
+                bundle.ui_map,
+                bundle.approval,
+                latest_record=record,
+            )
+            reconciled = bundle.model_copy(
+                update={"workflows": new_workflows, "approval": bundle_approval}
+            )
+            _write_manifest(reconciled, bundle_dir)
+            return updated_wf
         validate_workflow_artifact(wf)
         updated_wf = wf.model_copy(update={"approval": record})
         src.write_text(updated_wf.model_dump_json(indent=2), encoding="utf-8")
@@ -387,15 +559,15 @@ def update_artifact_approval(
     validate_ui_map(bundle.ui_map)
 
     matched = False
-    new_workflows: list[MinedWorkflowArtifact] = []
+    new_workflows_list: list[MinedWorkflowArtifact] = []
     for wf in bundle.workflows:
         if template_id is None or wf.template.template_id == template_id:
             matched = True
             validate_workflow_artifact(wf, ui_map=bundle.ui_map)
             updated_wf = wf.model_copy(update={"approval": record})
-            new_workflows.append(updated_wf)
+            new_workflows_list.append(updated_wf)
         else:
-            new_workflows.append(wf)
+            new_workflows_list.append(wf)
 
     if template_id is not None and not matched:
         known = ", ".join(wf.template.template_id for wf in bundle.workflows)
@@ -403,26 +575,40 @@ def update_artifact_approval(
             f"unknown template_id {template_id!r} (available: {known})"
         )
 
-    if status == "approved":
-        ui_map_approval = record
-        bundle_approval = (
-            record if all(wf.approval.is_approved for wf in new_workflows) else bundle.approval
+    new_workflows_tuple = tuple(new_workflows_list)
+    if template_id is None:
+        updated_ui_map = bundle.ui_map.model_copy(update={"approval": record})
+        updated_bundle = bundle.model_copy(
+            update={
+                "workflows": new_workflows_tuple,
+                "ui_map": updated_ui_map,
+                "approval": record,
+            }
         )
-    elif status == "rejected":
-        ui_map_approval = record if template_id is None else bundle.ui_map.approval
-        bundle_approval = record if template_id is None else bundle.approval
-    else:
-        ui_map_approval = record if template_id is None else bundle.ui_map.approval
-        bundle_approval = record if template_id is None else bundle.approval
+        save_mined_artifacts(updated_bundle, bundle_dir)
+        return updated_bundle
 
+    # Single --template update: write only the targeted workflow file + manifest.json.
+    wf_dir = bundle_dir / "workflows"
+    wf_dir.mkdir(parents=True, exist_ok=True)
+    for wf in new_workflows_tuple:
+        if wf.template.template_id == template_id:
+            (wf_dir / f"{wf.template.template_id}.json").write_text(
+                wf.model_dump_json(indent=2), encoding="utf-8"
+            )
+    bundle_approval = _derive_bundle_approval(
+        new_workflows_tuple,
+        bundle.ui_map,
+        bundle.approval,
+        latest_record=record,
+    )
     updated_bundle = bundle.model_copy(
         update={
-            "workflows": tuple(new_workflows),
-            "ui_map": bundle.ui_map.model_copy(update={"approval": ui_map_approval}),
+            "workflows": new_workflows_tuple,
             "approval": bundle_approval,
         }
     )
-    save_mined_artifacts(updated_bundle, bundle_dir)
+    _write_manifest(updated_bundle, bundle_dir)
     return updated_bundle
 
 
