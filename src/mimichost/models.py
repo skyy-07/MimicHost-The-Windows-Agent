@@ -125,6 +125,8 @@ class Persona(BaseModel):
 
     # -- typing -------------------------------------------------------------
     baseline_wpm: float = Field(default=52.0, gt=10, lt=180)
+    #: Optional fitted digraph log-normal intercept (ms); overrides WPM calibration.
+    keyboard_intercept_ms: float | None = Field(default=None, ge=25.0, le=900.0)
     #: Shape of the log-normal digraph latency (log-space sigma).
     digraph_sigma: float = Field(default=0.26, gt=0.05, lt=1.0)
     #: Probability that a keystroke lands on an adjacent key.
@@ -143,6 +145,8 @@ class Persona(BaseModel):
     overshoot_rate: float = Field(default=0.14, ge=0, le=0.6)
     #: Gain of the corrective submovement as a fraction of the overshoot.
     correction_gain: float = Field(default=0.72, ge=0.3, le=1.0)
+    #: Optional fitted click button-down dwell range (ms); defaults to (64, 132).
+    click_dwell_ms: tuple[float, float] | None = None
 
     # -- attention / fatigue ------------------------------------------------
     #: Fractional intensity lost per hour of continuous activity.
@@ -163,6 +167,18 @@ class Persona(BaseModel):
         if any(d < 0 or d > 6 for d in v):
             raise ValueError("work_days entries must be 0..6")
         return v
+
+    @field_validator("click_dwell_ms")
+    @classmethod
+    def _valid_click_dwell(cls, v: tuple[float, float] | None) -> tuple[float, float] | None:
+        if v is None:
+            return None
+        lo, hi = v
+        if not (math.isfinite(lo) and math.isfinite(hi)):
+            raise ValueError("click_dwell_ms values must be finite")
+        if lo < 10.0 or lo > 400.0 or hi < 10.0 or hi > 600.0 or lo > hi:
+            raise ValueError(f"click_dwell_ms out of bounds or unordered: {v}")
+        return (lo, hi)
 
     @computed_field  # type: ignore[prop-decorator]
     @property

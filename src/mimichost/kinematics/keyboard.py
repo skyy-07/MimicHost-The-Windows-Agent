@@ -120,7 +120,10 @@ class KeyboardModel:
         self.rng = rng
         self.layout = layout or QWERTY_LAYOUT
         self._bigram_table = self._build_delta_table()
-        self._mu0 = self._calibrate(persona.mean_char_interval_ms)
+        if persona.keyboard_intercept_ms is not None:
+            self._mu0 = float(persona.keyboard_intercept_ms)
+        else:
+            self._mu0 = self._calibrate(persona.mean_char_interval_ms)
 
     # -- calibration -------------------------------------------------------
     def _build_delta_table(self) -> list[tuple[float, float]]:
@@ -155,9 +158,9 @@ class KeyboardModel:
             return 380.0
         if key == "\n":
             return 160.0
-        if prev in ".!?":
+        if prev and prev in ".!?":
             return 240.0
-        if prev in ",;:":
+        if prev and prev in ",;:":
             return 90.0
         if key == " ":
             return 55.0
@@ -206,7 +209,7 @@ class KeyboardModel:
         def emit(key: str, t: float, *, shift: bool = False, hold: float | None = None) -> None:
             h = hold if hold is not None else rng.uniform(58.0, 104.0)  # type: ignore[attr-defined]
             if shift:
-                result.events.append(KeyEvent(t - 22.0, "shift", True))
+                result.events.append(KeyEvent(max(start_ms, t - 22.0), "shift", True))
                 result.events.append(KeyEvent(t + h + 16.0, "shift", False))
             result.events.append(KeyEvent(t, key, True))
             result.events.append(KeyEvent(t + h, key, False))
@@ -268,9 +271,9 @@ class KeyboardModel:
                 a, b = text[i], text[i + 1]
                 ka, sa = char_to_keys(a)
                 kb, sb = char_to_keys(b)
-                emit(ka, now, shift=sa)
-                now += rng.uniform(46.0, 92.0)  # type: ignore[attr-defined]
                 emit(kb, now, shift=sb)
+                now += rng.uniform(46.0, 92.0)  # type: ignore[attr-defined]
+                emit(ka, now, shift=sa)
                 buffer.extend([b, a])
                 delay = rng.uniform(250.0, 450.0)  # type: ignore[attr-defined]
                 detected = rng.random() < self.persona.typo_detection_rate  # type: ignore[attr-defined]
@@ -291,7 +294,7 @@ class KeyboardModel:
                         detect_at=now + delay if detected else None,
                     )
                 )
-                prev_key = kb
+                prev_key = ka
                 i += 2
                 continue
 
@@ -343,6 +346,8 @@ class KeyboardModel:
 
     def press_hotkey(self, keys: list[str], t_ms: float) -> list[KeyEvent]:
         """Emit a chord such as ``["ctrl", "s"]`` held for a human-ish duration."""
+        if not keys:
+            return []
         events: list[KeyEvent] = []
         t = t_ms
         for k in keys[:-1]:

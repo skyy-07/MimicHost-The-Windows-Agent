@@ -1,15 +1,87 @@
-"""Persona synthesis and circadian modelling."""
+"""Persona synthesis, calibration, and circadian modelling."""
 
 from __future__ import annotations
 
+from mimichost.persona.calibrate import (
+    MIN_SAMPLES,
+    fit_persona,
+    fit_persona_from_features,
+    fit_persona_from_paths,
+)
 from mimichost.persona.circadian import CircadianEngine, DayWindow
+from mimichost.persona.extract import (
+    DigraphSample,
+    ExtractedFeatures,
+    FittsPoint,
+    TremorEstimate,
+    extract_features,
+    extract_plan_features,
+    extract_telemetry_features_for_fit,
+)
 from mimichost.persona.generator import PersonaFactory, SocialGraph, build_social_graph, cohort
+from mimichost.persona.profile import (
+    CALIBRATION_BOUNDS,
+    FALLBACK_DEFAULTS,
+    FORBIDDEN_CONTENT_KEYS,
+    POLICY_REFERENCE,
+    SCHEMA_VERSION,
+    SUPPORTED_SCHEMA_MAJOR,
+    AppUsageFit,
+    CalibrationBounds,
+    ConsentRecord,
+    ConsentRequiredError,
+    FeatureSummary,
+    FitDiagnostic,
+    KinematicParameters,
+    PersonaProfile,
+    ProfileVersionError,
+    Provenance,
+    TemporalSummary,
+    TrafficSummary,
+    anonymise_source_id,
+    load_profile,
+    save_profile,
+    validate_no_raw_content_keys,
+)
 
 __all__ = [
+    "CALIBRATION_BOUNDS",
+    "FALLBACK_DEFAULTS",
+    "FORBIDDEN_CONTENT_KEYS",
+    "MIN_SAMPLES",
+    "POLICY_REFERENCE",
+    "SCHEMA_VERSION",
+    "SUPPORTED_SCHEMA_MAJOR",
+    "AppUsageFit",
+    "CalibrationBounds",
     "CircadianEngine",
+    "ConsentRecord",
+    "ConsentRequiredError",
     "DayWindow",
+    "DigraphSample",
+    "ExtractedFeatures",
+    "FeatureSummary",
+    "FitDiagnostic",
+    "FittsPoint",
+    "KinematicParameters",
     "PersonaFactory",
+    "PersonaProfile",
+    "ProfileVersionError",
+    "Provenance",
     "SocialGraph",
+    "TemporalSummary",
+    "TrafficSummary",
+    "TremorEstimate",
+    "anonymise_source_id",
     "build_social_graph",
     "cohort",
+    "extract_features",
+    "extract_plan_features",
+    "extract_telemetry_features_for_fit",
+    "fit_persona",
+    "fit_persona_from_features",
+    "fit_persona_from_paths",
+    "load_profile",
+    "save_profile",
+    "validate_no_raw_content_keys",
 ]

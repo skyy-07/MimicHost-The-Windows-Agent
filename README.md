@@ -144,7 +144,8 @@ GET  /api/runs
 | Command | Purpose |
 | --- | --- |
 | `mimichost personas` | Generate a cohort and its communication graph. |
-| `mimichost simulate` | Simulate a session; optionally replay at `--speed`. |
+| `mimichost fit-persona` | Fit a consented, privacy-preserving persona profile from telemetry. |
+| `mimichost simulate` | Simulate a session (from `--persona` or `--profile`); optionally replay at `--speed`. |
 | `mimichost run-job` | Execute a closed-loop office workflow over CSV/Excel/ticket/email jobs (dry-run by default, `--live --arm` on Windows). |
 | `mimichost mine` | Mine workflow DAG templates and UI target maps from authorised session traces into reviewable JSON (`draft` by default). |
 | `mimichost review-mined` | Inspect, approve, or reject mined workflow and UI target map artifacts. |
@@ -229,6 +230,7 @@ but individually detectable, `≥ 55` suspicious, below that detectable.
 | Document | Contents |
 | --- | --- |
 | [ARCHITECTURE.md](docs/ARCHITECTURE.md) | Data flow, single clock, determinism, models, scoring, extension points. |
+| [CALIBRATION.md](docs/CALIBRATION.md) | Fitting consented persona profiles, CLI/API usage, bounds, fallbacks, privacy. |
 | [ACTUATION.md](docs/ACTUATION.md) | Wire protocol, Windows agent, input backends, safety interlocks, troubleshooting. |
 | [PERCEPTION.md](docs/PERCEPTION.md) | UIA/OCR/vision grounding, screen-state verification, optional dependencies, privacy. |
 | [OFFICE_RUNNER.md](docs/OFFICE_RUNNER.md) | Structured job inputs, closed-loop office workflows, retries/popups/pacing, reports. |

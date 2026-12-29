@@ -134,7 +134,7 @@ def plan_trajectory(
         frac = minimum_jerk_position(warped)
         t = tau * duration_ms
         if rng is not None and 0 < i < n - 1:
-            t = max(0.0, t + rng.gauss(0.0, time_jitter_ms))  # type: ignore[attr-defined]
+            t = max(ts[-1], min(duration_ms, t + rng.gauss(0.0, time_jitter_ms)))  # type: ignore[attr-defined]
         ts.append(t)
         xs.append(start[0] + dx * frac)
         ys.append(start[1] + dy * frac)
