@@ -356,7 +356,8 @@ class TemporalSummary(BaseModel):
     distraction_rate_per_hour: float = Field(default=2.4, ge=0.0, le=12.0)
     attention_span_minutes: float = Field(default=23.0, gt=3.0, le=120.0)
     app_switches_per_hour: float | None = Field(default=None, ge=0.0)
-    #: Normalised hourly activity intensity across local hours 0..23 (sums to ~1 when populated).
+    #: Normalised hourly activity intensity across hours 0..23 (sums to ~1 when populated).
+    #: Aware timestamps are converted to UTC before bucketing; naive timestamps use their wall clock as-is.
     circadian_curve_24h: tuple[float, ...] = Field(default_factory=lambda: tuple(0.0 for _ in range(24)))
     observed_hours_24h: tuple[int, ...] = Field(default_factory=lambda: tuple(0 for _ in range(24)))
 
@@ -382,7 +383,12 @@ class TemporalSummary(BaseModel):
 
 
 class TrafficSummary(BaseModel):
-    """Aggregate process/network arrival statistics for telemetry projection."""
+    """Diagnostic-only aggregate process/network arrival statistics.
+
+    Informational in v1: these summaries are recorded for inspection and fit
+    diagnostics only and are not consumed by ``to_persona()``,
+    ``SimulationRunner``, ``plan_to_telemetry()``, or ``export-telemetry``.
+    """
 
     model_config = ConfigDict(frozen=True, extra="forbid")
 
@@ -405,6 +411,8 @@ class PersonaProfile(BaseModel):
     temporal: TemporalSummary = Field(default_factory=TemporalSummary)
     apps: tuple[AppUsageFit, ...] = ()
     traffic: TrafficSummary = Field(default_factory=TrafficSummary)
+    #: Informational diagnostic summaries (includes pointer speed/curvature and task duration quantiles,
+    #: which are not consumed by kinematics or simulation in v1).
     features: dict[str, FeatureSummary] = Field(default_factory=dict)
     diagnostics: dict[str, FitDiagnostic] = Field(default_factory=dict)
     warnings: tuple[str, ...] = ()

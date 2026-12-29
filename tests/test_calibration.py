@@ -547,6 +547,23 @@ class TestKinematicsAndRunnerIntegration:
         assert profile.traffic.processes_per_hour is not None
         assert sum(profile.temporal.circadian_curve_24h) == pytest.approx(1.0, abs=0.01)
 
+    def test_aware_telemetry_timestamps_bucketed_in_utc(self) -> None:
+        ist = timezone(timedelta(hours=5, minutes=30))
+        # 2026-03-04 14:30+05:30 == 2026-03-04 09:00 UTC.
+        base_ist = datetime(2026, 3, 4, 14, 30, tzinfo=ist)
+        events = [
+            TelemetryEvent(
+                ts=base_ist + timedelta(minutes=i * 10),
+                channel=Channel.SYSMON,
+                event_id=1,
+                image=r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+            )
+            for i in range(4)
+        ]
+        profile = fit_persona(events, consent_ref="TZ-UTC-1", acknowledge_consent=True)
+        assert profile.temporal.circadian_curve_24h[9] == pytest.approx(1.0, abs=1e-6)
+        assert profile.temporal.circadian_curve_24h[14] == 0.0
+
 
 class TestHeldOutEvaluation:
     def test_fitted_persona_beats_default_on_held_out_session(self) -> None:

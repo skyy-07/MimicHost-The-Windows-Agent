@@ -767,28 +767,30 @@ def extract_plan_features(
         if _is_finite(gap_s) and gap_s >= 0.0:
             feats.network_interval_s.append(gap_s)
 
-    # Temporal histograms and active hours.
-    span_s = max(0.0, (plan.finished_at - plan.started_at).total_seconds())
+    # Temporal histograms and active hours (aware timestamps normalised to UTC).
+    started_utc = plan.started_at.astimezone(timezone.utc) if plan.started_at.tzinfo else plan.started_at
+    finished_utc = plan.finished_at.astimezone(timezone.utc) if plan.finished_at.tzinfo else plan.finished_at
+    span_s = max(0.0, (finished_utc - started_utc).total_seconds())
     if _is_finite(span_s) and span_s > 0.0:
-        _record_hourly_window(feats, plan.started_at, plan.finished_at)
+        _record_hourly_window(feats, started_utc, finished_utc)
         active_s = max(0.0, span_s - lunch_total_s)
         active_h = active_s / 3600.0
         feats.total_active_hours += active_h
         if launch_times_s and active_h > 0.0:
             feats.processes_per_hour.append(len(launch_times_s) / active_h)
-        feats.work_start_minutes.append(plan.started_at.hour * 60.0 + plan.started_at.minute)
-        feats.work_end_minutes.append(plan.finished_at.hour * 60.0 + plan.finished_at.minute)
+        feats.work_start_minutes.append(started_utc.hour * 60.0 + started_utc.minute)
+        feats.work_end_minutes.append(finished_utc.hour * 60.0 + finished_utc.minute)
 
-    # Bin non-move input events (or timeline events) into 24h activity histogram.
+    # Bin non-move input events (or timeline events) into 24h UTC activity histogram.
     if valid_inputs:
         for ev in valid_inputs:
             if ev.kind is InputKind.MOUSE_MOVE:
                 continue
-            dt = plan.started_at + _td_ms(ev.t_ms)
+            dt = started_utc + _td_ms(ev.t_ms)
             feats.hourly_activity_counts[dt.hour] += 1.0
     else:
         for t_ms in activity_times_ms:
-            dt = plan.started_at + _td_ms(t_ms)
+            dt = started_utc + _td_ms(t_ms)
             feats.hourly_activity_counts[dt.hour] += 1.0
 
     return feats
@@ -809,7 +811,10 @@ def extract_telemetry_features_for_fit(
 
     Only timestamps, known ``AppKind`` mappings, and Sysmon/Security event IDs
     are used.  Command lines, usernames, hostnames, URLs, IPs, and raw payloads
-    are never read or stored.
+    are never read or stored.  Timezone-aware timestamps are converted to UTC
+    before bucketing ``work_days_observed``, ``work_start_minutes``,
+    ``work_end_minutes``, and ``hourly_activity_counts``; naive timestamps are
+    used as-is.
     """
     feats = ExtractedFeatures(session_count=1 if events else 0, source_formats=[source_format])
     if not events:
@@ -864,11 +869,12 @@ def extract_telemetry_features_for_fit(
         last_app_ts = proc.ts
         last_app_kind = kind
 
-    # Group by day for active hours & circadian intensity.
+    # Group by UTC day for active hours & circadian intensity (naive timestamps used as-is).
     by_day: dict[Any, list[datetime]] = defaultdict(list)
     for ev in ordered:
-        by_day[ev.ts.date()].append(ev.ts)
-        feats.hourly_activity_counts[ev.ts.hour] += 1.0
+        ts_utc = ev.ts.astimezone(timezone.utc) if ev.ts.tzinfo else ev.ts
+        by_day[ts_utc.date()].append(ts_utc)
+        feats.hourly_activity_counts[ts_utc.hour] += 1.0
 
     for day_times in by_day.values():
         day_times.sort()

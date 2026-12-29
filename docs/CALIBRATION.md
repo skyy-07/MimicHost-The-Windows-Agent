@@ -71,11 +71,18 @@ For in-memory `RunPlan` objects or `list[TelemetryEvent]`, call
 | Group | Extracted features | Mapped model fields | Fallback on sparse/bad data |
 | --- | --- | --- | --- |
 | Keyboard | Layout-adjusted digraph intervals, WPM, typo & repair rates (or backspace runs) | `KeyboardModel` intercept (`keyboard_intercept_ms`), `digraph_sigma`, `baseline_wpm`, `typo_rate`, `typo_detection_rate` | `175 ms`, `0.26`, `52 WPM`, `0.017`, `0.82` |
-| Pointer | Click dwell, speed, curvature, overshoot, Fitts `(D, T)`, FFT tremor | `PointerModel` `fitts_a_ms`, `fitts_b_ms`, `click_dwell_ms`, `overshoot_rate`; `TremorModel` `tremor_amplitude`, `tremor_frequency_hz` | `118 ms`, `132 ms`, `(64, 132) ms`, `0.14`, `0.55 px`, `9.4 Hz` |
+| Pointer | Click dwell, speed, curvature, overshoot, Fitts `(D, T)`, FFT tremor | `PointerModel` `fitts_a_ms`, `fitts_b_ms`, `click_dwell_ms`, `overshoot_rate`; `TremorModel` `tremor_amplitude`, `tremor_frequency_hz` *(speed & curvature summaries in `profile.features` are diagnostic-only in v1)* | `118 ms`, `132 ms`, `(64, 132) ms`, `0.14`, `0.55 px`, `9.4 Hz` |
 | Apps | Dwell per known `AppKind`, switch rate | `Persona.apps` weights and `dwell_seconds` | `DEFAULT_APPS` entries |
 | Temporal | Active hours, 24h circadian curve, distraction rate, attention span | `chronotype`, `work_start`, `work_end`, `work_days` (only if ≥ 5 weekdays observed), `distraction_rate_per_hour`, `attention_span_minutes` | `intermediate`, `08:45–17:30`, Mon–Fri, `2.4/h`, `23 min` |
-| Tasks | Task duration summary quantiles | Stored in `profile.features["task_duration_s"]` | `source_kind: "unavailable"` |
-| Traffic | Process/network inter-arrival times | Stored in `profile.traffic` (`observed` for EVTX/CSV/JSONL, `projected` for `RunPlan`) | `source_kind: "unavailable"` |
+| Tasks *(diagnostic-only)* | Task duration summary quantiles | Informational v1 summary in `profile.features["task_duration_s"]` (not consumed by `SimulationRunner`) | `source_kind: "unavailable"` |
+| Traffic *(diagnostic-only)* | Process/network inter-arrival times | Informational v1 summary in `profile.traffic` (`observed` for EVTX/CSV/JSONL, `projected` for `RunPlan`; not consumed by `SimulationRunner`, `plan_to_telemetry()`, or `export-telemetry`) | `source_kind: "unavailable"` |
+
+> [!NOTE]
+> **Timezone convention (v1):** Timezone-aware timestamps (including UTC-normalised
+> EVTX/CSV/JSONL records) are converted to **UTC** before bucketing
+> `circadian_curve_24h`, `work_start`, `work_end`, and `work_days`. Naive
+> timestamps are bucketed using their wall clock as-is. Support for an explicit
+> worker local-timezone option (`--tz`) is deferred to a follow-up issue.
 
 Every fitted parameter is bounded to `CALIBRATION_BOUNDS` (aligned with
 `models.Persona` validators). Non-finite values (`NaN`, `Inf`), negative
