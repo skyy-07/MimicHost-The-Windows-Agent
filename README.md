@@ -137,6 +137,9 @@ POST /api/simulate      {persona_id, seed, hours, day, include_distractions}
 POST /api/score         {run_id, baseline_run_id?}
 GET  /api/demo?hours=2&seed=20260101
 GET  /api/runs
+GET  /api/settings
+PATCH /api/settings     {scope: "user"|"project", values: {...}}
+POST /api/settings/reset {scope: "user"|"project"}
 ```
 
 ## CLI overview
@@ -156,6 +159,7 @@ GET  /api/runs
 | `mimichost export-telemetry` | Project a plan onto Sysmon-shaped events. |
 | `mimichost demo` | Full persona -> simulation -> score demonstration. |
 | `mimichost serve` | Dashboard and JSON API. |
+| `mimichost settings` | Manage layered user/project preferences (`show`, `path`, `get`, `set`, `unset`, `reset`, `validate`). |
 
 ## Workflow mining
 
@@ -261,6 +265,7 @@ but individually detectable, `≥ 55` suspicious, below that detectable.
 | [OFFICE_RUNNER.md](docs/OFFICE_RUNNER.md) | Structured job inputs, closed-loop office workflows, retries/popups/pacing, reports. |
 | [WORKFLOWS.md](docs/WORKFLOWS.md) | Workflow DAG authoring, action kinds, UI regions, content placeholders. |
 | [SELF_LEARNING.md](docs/SELF_LEARNING.md) | Validation-gated self-learning loop: algorithm, metrics, workspace, safety/privacy. |
+| [SETTINGS.md](docs/SETTINGS.md) | Layered user/project TOML preferences, precedence, CLI/API, and forbidden keys. |
 | [RESPONSIBLE_USE.md](docs/RESPONSIBLE_USE.md) | Authorised use, prohibited use, safety controls, data handling. |
 | [agent/MimicHost.Agent/README.md](agent/MimicHost.Agent/README.md) | Build and run the .NET 8 Windows agent. |
 
@@ -269,6 +274,7 @@ but individually detectable, `≥ 55` suspicious, below that detectable.
 ```
 src/mimichost/
   models.py            pydantic models: Persona, RunPlan, InputEvent, ScoreReport
+  settings.py          layered TOML settings (override > project > user > defaults)
   persona/             circadian intensity, fatigue, persona/cohort generation
   mining/              authorised session traces, deterministic DAG/UI miner, approval gate
   learning/            validation-gated self-learning loop (champion/challenger miner tuning)

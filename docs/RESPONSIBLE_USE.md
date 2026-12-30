@@ -65,6 +65,7 @@ MimicHost defaults to doing nothing:
 | Event count | bounded | Plans over `max_events` are rejected. |
 | Kill switch | available | Set `SafetyPolicy.kill_switch` to a file path; replay aborts while it exists. |
 | Recording | on for armed replay | `RecordingBackend` writes a JSONL command trace next to the plan. |
+| Settings | non-sensitive only | TOML preferences (`~/.config/mimichost/config.toml` / `.mimichost.toml`) strictly reject secrets, tokens, `live`/`arm`, allow-lists, and consent/approval flags. |
 
 The agent requires a token whenever it is not isolated to a single-user lab VM;
 pass the same value with `--token` on the `simulate` command:

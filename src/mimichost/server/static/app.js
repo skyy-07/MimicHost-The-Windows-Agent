@@ -290,6 +290,115 @@ function drawGauge(score, colour) {
 /* actions                                                            */
 /* ------------------------------------------------------------------ */
 
+function setSrcBadge(id, source) {
+  const badge = $(`#src-${id}`);
+  if (!badge) return;
+  badge.textContent = source || "default";
+  badge.className = `src-badge src-${source || "default"}`;
+}
+
+function renderSettings(payload, applyToSessionControls = false) {
+  const s = payload.settings || {};
+  const g = s.general || {};
+  const m = s.mining || {};
+  const o = s.office || {};
+  const src = payload.sources || {};
+
+  $("#set-default_seed").value = g.default_seed ?? 20260101;
+  $("#set-default_hours").value = g.default_hours ?? 2.0;
+  $("#set-baseline_seed").value = g.baseline_seed ?? 777;
+  $("#set-desktop_width").value = g.desktop_width ?? 1920;
+  $("#set-desktop_height").value = g.desktop_height ?? 1080;
+  $("#set-min_workflow_support").value = m.min_workflow_support ?? 2;
+  $("#set-include_distractions").checked = Boolean(g.include_distractions ?? true);
+  $("#set-redact_text").checked = Boolean(m.redact_text ?? true);
+  $("#set-pace").checked = Boolean(o.pace ?? false);
+  $("#set-local_ocr").checked = Boolean(o.local_ocr ?? false);
+
+  setSrcBadge("default_seed", src["general.default_seed"]);
+  setSrcBadge("default_hours", src["general.default_hours"]);
+  setSrcBadge("baseline_seed", src["general.baseline_seed"]);
+  setSrcBadge("desktop_width", src["general.desktop_width"]);
+  setSrcBadge("desktop_height", src["general.desktop_height"]);
+  setSrcBadge("include_distractions", src["general.include_distractions"]);
+  setSrcBadge("min_workflow_support", src["mining.min_workflow_support"]);
+  setSrcBadge("redact_text", src["mining.redact_text"]);
+  setSrcBadge("pace", src["office.pace"]);
+  setSrcBadge("local_ocr", src["office.local_ocr"]);
+
+  if (applyToSessionControls) {
+    const hrs = Number(g.default_hours ?? 2.0);
+    $("#hours").value = Math.min(8, Math.max(0.25, hrs));
+    $("#hours-label").textContent = `${Number($("#hours").value).toFixed(2).replace(/\.00$/, "")} h`;
+    $("#seed").value = g.default_seed ?? 20260101;
+    $("#distractions").checked = Boolean(g.include_distractions ?? true);
+  }
+  const paths = payload.paths || {};
+  const active = [];
+  if (paths.user_exists) active.push("user");
+  if (paths.project_exists) active.push("project");
+  $("#settings-status").textContent = active.length ? `layers: ${active.join(" + ")}` : "built-in defaults";
+}
+
+async function loadSettings(applyToSessionControls = true) {
+  const payload = await api("/api/settings");
+  state.settings = payload;
+  renderSettings(payload, applyToSessionControls);
+  return payload;
+}
+
+async function saveSettings() {
+  const scope = $("#settings-scope").value || "user";
+  $("#settings-save").disabled = true;
+  $("#settings-reset").disabled = true;
+  try {
+    const values = {
+      "general.default_seed": Number($("#set-default_seed").value),
+      "general.default_hours": Number($("#set-default_hours").value),
+      "general.baseline_seed": Number($("#set-baseline_seed").value),
+      "general.desktop_width": Number($("#set-desktop_width").value),
+      "general.desktop_height": Number($("#set-desktop_height").value),
+      "general.include_distractions": $("#set-include_distractions").checked,
+      "mining.min_workflow_support": Number($("#set-min_workflow_support").value),
+      "mining.redact_text": $("#set-redact_text").checked,
+      "office.pace": $("#set-pace").checked,
+      "office.local_ocr": $("#set-local_ocr").checked,
+    };
+    const payload = await api("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify({ scope, values }),
+    });
+    state.settings = payload;
+    renderSettings(payload, true);
+    $("#settings-status").textContent = `saved to ${scope}`;
+  } catch (err) {
+    $("#settings-status").textContent = `error: ${err.message || err}`;
+  } finally {
+    $("#settings-save").disabled = false;
+    $("#settings-reset").disabled = false;
+  }
+}
+
+async function resetSettingsLayer() {
+  const scope = $("#settings-scope").value || "user";
+  $("#settings-save").disabled = true;
+  $("#settings-reset").disabled = true;
+  try {
+    const payload = await api("/api/settings/reset", {
+      method: "POST",
+      body: JSON.stringify({ scope }),
+    });
+    state.settings = payload;
+    renderSettings(payload, true);
+    $("#settings-status").textContent = `reset ${scope} layer`;
+  } catch (err) {
+    $("#settings-status").textContent = `error: ${err.message || err}`;
+  } finally {
+    $("#settings-save").disabled = false;
+    $("#settings-reset").disabled = false;
+  }
+}
+
 async function loadPersonas() {
   const data = await api("/api/personas");
   state.personas = data.personas;
@@ -354,6 +463,8 @@ async function boot() {
     $("#hours-label").textContent = `${Number(e.target.value).toFixed(2).replace(/\.00$/, "")} h`;
   });
   $("#run").addEventListener("click", runSimulation);
+  $("#settings-save").addEventListener("click", saveSettings);
+  $("#settings-reset").addEventListener("click", resetSettingsLayer);
   window.addEventListener("resize", () => {
     if (state.run) drawActivity(state.run);
     if (state.report) {
@@ -364,6 +475,7 @@ async function boot() {
   });
 
   try {
+    await loadSettings(true);
     await loadPersonas();
     setStatus("ready", "idle");
     await runSimulation();
