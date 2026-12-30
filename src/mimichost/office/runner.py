@@ -345,6 +345,7 @@ class OfficeTaskRunner:
         )
 
     def execute_job(self, record: JobRecord) -> JobResult:
+        self.backend.record_task_boundary(label=record.record_id)
         started_at = datetime.now(timezone.utc)
         started_mono = time.monotonic()
         steps_out: list[StepResult] = []

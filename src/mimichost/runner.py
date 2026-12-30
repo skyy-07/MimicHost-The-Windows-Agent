@@ -360,6 +360,17 @@ class SimulationRunner:
         else:
             self._launch(app)
 
+    def _target_label(self, action: ActionSpec) -> str | None:
+        """Human-readable target label carried on pointer events for trace capture."""
+        explicit = action.params.get("target_label")
+        if isinstance(explicit, str) and explicit.strip():
+            return explicit.strip()
+        name = action.params.get("region")
+        region = self._region(str(name) if name else None, self._current_app)
+        if region.label:
+            return region.label
+        return str(name) if name else None
+
     def _move(self, action: ActionSpec) -> MouseEvent:
         name = action.params.get("region")
         region = self._region(str(name) if name else None, self._current_app)
@@ -371,7 +382,7 @@ class SimulationRunner:
             target_width_px=region.width_px(self.config.desktop),
             fatigue=self._fatigue(),
         )
-        self._add_mouse(result.events)
+        self._add_mouse(result.events, label=self._target_label(action))
         self._cursor.x, self._cursor.y = result.events[-1].x, result.events[-1].y
         self._elapsed_ms = max(self._elapsed_ms, result.events[-1].t_ms)
         return result.events[-1]
@@ -381,7 +392,7 @@ class SimulationRunner:
         clicks = self.pointer.click(
             (last.x, last.y), t_ms=self._elapsed_ms + self._content_rng.uniform(90, 210), double=double
         )
-        self._add_mouse(clicks)
+        self._add_mouse(clicks, label=self._target_label(action))
         self._elapsed_ms = max(self._elapsed_ms, clicks[-1].t_ms)
         self._sync_state()
 
@@ -456,6 +467,7 @@ class SimulationRunner:
         button: str | None = None,
         wheel: int | None = None,
         app: str | None = None,
+        label: str | None = None,
     ) -> None:
         w, h = self.config.desktop
         self._inputs.append(
@@ -469,10 +481,11 @@ class SimulationRunner:
                 button=button,  # type: ignore[arg-type]
                 wheel_delta=wheel,
                 app=app,
+                label=label,
             )
         )
 
-    def _add_mouse(self, events: list[MouseEvent]) -> None:
+    def _add_mouse(self, events: list[MouseEvent], *, label: str | None = None) -> None:
         for e in events:
             if e.kind == "move":
                 kind = InputKind.MOUSE_MOVE
@@ -483,7 +496,7 @@ class SimulationRunner:
             else:
                 kind = InputKind.MOUSE_UP
             self._emit_input(kind, t_ms=e.t_ms, x=e.x, y=e.y, button=e.button,
-                             wheel=e.wheel if e.wheel else None)
+                             wheel=e.wheel if e.wheel else None, label=label)
 
     def _note(self, kind: str, detail: str = "", **payload: object) -> None:
         self._events.append(

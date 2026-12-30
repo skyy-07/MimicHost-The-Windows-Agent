@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import time
+from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -14,13 +16,14 @@ from rich.table import Table
 
 from mimichost import __version__
 from mimichost.actuation import (
+    ActuationBackend,
     AgentBackend,
     DryRunBackend,
     RecordingBackend,
     SafetyPolicy,
     replay_plan,
 )
-from mimichost.learning import LearningConfig, SelfLearningLoop
+from mimichost.learning import LearningConfig, LearningCycleRecord, SelfLearningLoop
 from mimichost.mining import (
     ApprovalRequiredError,
     ApprovalStatus,
@@ -30,6 +33,7 @@ from mimichost.mining import (
     MinedWorkflowArtifact,
     MiningConfig,
     load_mined_bundle,
+    load_session_trace,
     load_session_traces,
     load_ui_map_artifact,
     load_workflow_artifact,
@@ -38,7 +42,7 @@ from mimichost.mining import (
     update_artifact_approval,
 )
 from mimichost.mining.artifacts import _detect_artifact_kind
-from mimichost.models import Persona
+from mimichost.models import InputEvent, InputKind, Persona, RunPlan
 from mimichost.office import (
     OfficeTaskRunner,
     OfficeWorkflow,
@@ -49,6 +53,7 @@ from mimichost.office import (
 from mimichost.perception import (
     GroundedTarget,
     GroundingResolver,
+    OcrEngine,
     ScreenStateVerifier,
     TargetSpec,
     TransitionExpectation,
@@ -128,6 +133,144 @@ def _persona_table(people: list[Persona]) -> Table:
             f"{p.work_start.strftime('%H:%M')}–{p.work_end.strftime('%H:%M')}",
         )
     return table
+
+
+def _print_learning_record(record: LearningCycleRecord, workspace: Path) -> None:
+    table = Table(title=f"Self-learning cycle {record.cycle}", show_header=True)
+    table.add_column("metric")
+    table.add_column("value", justify="right")
+    table.add_row("outcome", record.outcome)
+    table.add_row("trace library", str(record.total_traces))
+    table.add_row("new traces", str(len(record.new_trace_ids)))
+    table.add_row("train sessions", str(len(record.train_sessions)))
+    table.add_row("validation sessions", str(len(record.validation_sessions)))
+    table.add_row("configurations evaluated", str(record.evaluated_candidates))
+    if record.candidate_evaluation is not None:
+        ev = record.candidate_evaluation
+        table.add_row("candidate score", f"{ev.score:.3f}")
+        table.add_row("  sequence coverage", f"{ev.sequence_coverage:.3f}")
+        table.add_row("  target coverage", f"{ev.target_coverage:.3f}")
+    if record.champion_evaluation is not None:
+        table.add_row("champion score", f"{record.champion_evaluation.score:.3f}")
+    if record.candidate_digest:
+        table.add_row("candidate digest", record.candidate_digest)
+    if record.current_path:
+        table.add_row("current model", str(workspace / record.current_path))
+    if record.candidate_path:
+        table.add_row("candidate saved", str(workspace / record.candidate_path))
+    if record.archived_previous:
+        table.add_row("previous archived", str(workspace / record.archived_previous))
+    console.print(table)
+
+    if record.notes:
+        console.print(f"[dim]{record.notes}[/dim]")
+    if record.approval_required:
+        console.print(
+            "Next step: [bold]mimichost review-mined --path "
+            f"{workspace / 'current'} --approve --reviewer <name>[/bold]",
+            soft_wrap=True,
+        )
+        console.print(
+            "The learned model is a draft; it cannot execute until explicitly approved.",
+            soft_wrap=True,
+        )
+
+
+def _auto_ingest_trace(trace_path: Path, workspace: Path) -> LearningCycleRecord:
+    """Feed one captured replay trace into the redacted draft-only learning loop."""
+    try:
+        trace = load_session_trace(trace_path)
+        loop = SelfLearningLoop(workspace, config=LearningConfig(redact_text=True))
+        record = loop.run_cycle([trace])
+    except (ValueError, PermissionError, ArtifactValidationError) as exc:
+        console.print(Panel(str(exc), title="Learning refused", border_style="red"))
+        raise typer.Exit(code=2) from exc
+    _print_learning_record(record, workspace)
+    return record
+
+
+def _executable_name(path: str) -> str:
+    return path.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+
+
+def _replay_safety_policy(
+    persona: Persona,
+    allow: list[str],
+    *,
+    live: bool,
+    arm: bool,
+    hours: float,
+) -> SafetyPolicy:
+    """Build the replay policy; dry-run validates mapped apps without live risk."""
+    requested = {_executable_name(a) for a in allow if a.strip()}
+    if live and arm:
+        allowed = frozenset(requested)
+        allow_launch = bool(allowed)
+    else:
+        allowed = frozenset(
+            requested | {_executable_name(app.executable) for app in persona.apps}
+        )
+        allow_launch = True
+    return SafetyPolicy(
+        allowed_executables=allowed,
+        allow_launch=allow_launch,
+        max_duration_s=hours * 3600.0 + 60,
+    )
+
+
+def _replay_and_record(
+    plan: RunPlan,
+    persona: Persona,
+    *,
+    out: Path,
+    speed: float,
+    policy: SafetyPolicy,
+    backend: ActuationBackend,
+    session_trace: Path | None,
+    learning_workspace: Path | None,
+) -> None:
+    """Replay a plan, emit an authorised session trace, and optionally learn from it."""
+    trace = out.with_suffix(".trace.jsonl")
+    session_path = session_trace or out.with_suffix(".session.json")
+    with RecordingBackend(
+        backend,
+        trace,
+        session_trace=session_path,
+        authorised=True,
+        session_id=plan.run_id,
+        persona_id=persona.persona_id,
+    ) as recording:
+
+        def _before_event(ev: InputEvent, _index: int) -> None:
+            recording.set_trace_time(ev.t_ms)
+            if (
+                ev.kind is InputKind.MOUSE_DOWN
+                and ev.label
+                and ev.x is not None
+                and ev.y is not None
+            ):
+                recording.record_target_observation(
+                    label=ev.label,
+                    x=ev.x,
+                    y=ev.y,
+                    source="heuristic",
+                )
+
+        stats = replay_plan(
+            plan,
+            recording,
+            persona=persona,
+            speed=speed,
+            policy=policy,
+            before_event=_before_event,
+        )
+    console.print(
+        f"replayed {stats.commands:,} commands in {stats.wall_seconds:.1f}s "
+        f"({stats.moves:,} moves, {stats.keys:,} keys) → {trace}"
+    )
+    console.print(f"authorised session trace → {session_path}")
+    if learning_workspace is not None:
+        _auto_ingest_trace(session_path, learning_workspace)
 
 
 # --------------------------------------------------------------------------- #
@@ -257,12 +400,30 @@ def simulate(
     day: str | None = typer.Option(None, "--day", help="YYYY-MM-DD (defaults to next workday)."),
     hours: float = typer.Option(2.0, "--hours", "-h", help="Session length in hours."),
     out: Path = typer.Option(Path("runs/plan.json"), "--out", "-o", help="Where to write the plan."),
-    speed: float = typer.Option(0.0, "--speed", help="Replay speed after simulation (0 = do not replay)."),
+    speed: float = typer.Option(
+        0.0,
+        "--speed",
+        help="Replay speed after simulation (0 = skip replay unless trace capture is requested).",
+    ),
     live: bool = typer.Option(False, "--live", help="Replay against the Windows agent (requires --arm)."),
     arm: bool = typer.Option(False, "--arm", help="Confirm you are on an authorised lab host."),
     allow: list[str] = typer.Option([], "--allow", help="Executable allow-list entry (repeatable)."),
     port: int = typer.Option(8787, "--port", help="Agent TCP port."),
     token: str | None = typer.Option(None, "--token", help="Agent handshake token."),
+    session_trace: Path | None = typer.Option(
+        None,
+        "--session-trace",
+        help="Structured authorised session trace path (default: <out>.session.json); implies replay.",
+    ),
+    learning_workspace: Path | None = typer.Option(
+        None,
+        "--learning-workspace",
+        "--learn-workspace",
+        help=(
+            "Capture an authorised trace and auto-ingest it into this redacted "
+            "draft-only learning workspace (implies replay)."
+        ),
+    ),
 ) -> None:
     """Simulate a work session and optionally replay it."""
     if profile is not None and persona_id is not None:
@@ -301,7 +462,8 @@ def simulate(
     table.add_row("plan written", str(out))
     console.print(table)
 
-    if speed <= 0:
+    capture_requested = session_trace is not None or learning_workspace is not None
+    if speed <= 0 and not capture_requested:
         return
     if live and not arm:
         console.print(
@@ -314,21 +476,24 @@ def simulate(
             )
         )
         raise typer.Exit(code=2)
+    if speed < 0:
+        raise typer.BadParameter("--speed must be >= 0")
+    if live and speed <= 0:
+        raise typer.BadParameter("--speed must be > 0 for live replay")
 
-    policy = SafetyPolicy(
-        allowed_executables=frozenset(a.lower() for a in allow),
-        allow_launch=bool(allow) and arm,
-        max_duration_s=hours * 3600.0 + 60,
-    )
+    policy = _replay_safety_policy(p, allow, live=live, arm=arm, hours=hours)
     backend = (
         AgentBackend(port=port, token=token) if live and arm else DryRunBackend()
     )
-    trace = out.with_suffix(".trace.jsonl")
-    with RecordingBackend(backend, trace) as recording:
-        stats = replay_plan(plan, recording, persona=p, speed=speed, policy=policy)
-    console.print(
-        f"replayed {stats.commands:,} commands in {stats.wall_seconds:.1f}s "
-        f"({stats.moves:,} moves, {stats.keys:,} keys) → {trace}"
+    _replay_and_record(
+        plan,
+        p,
+        out=out,
+        speed=speed,
+        policy=policy,
+        backend=backend,
+        session_trace=session_trace,
+        learning_workspace=learning_workspace,
     )
 
 
@@ -428,8 +593,12 @@ def export_telemetry(
 class _DryRunResolver(GroundingResolver):
     """Synthetic UIA resolver used only with the dry-run backend."""
 
-    def __init__(self) -> None:
-        super().__init__()
+    def __init__(
+        self,
+        *,
+        on_resolved: Callable[[GroundedTarget, TargetSpec], None] | None = None,
+    ) -> None:
+        super().__init__(on_resolved=on_resolved)
 
     def resolve(
         self,
@@ -450,7 +619,7 @@ class _DryRunResolver(GroundingResolver):
             "enabled": True,
             "offscreen": False,
         }
-        return GroundedTarget(
+        resolved = GroundedTarget(
             source="uia",
             element=elem,
             screen=screen_info,
@@ -462,6 +631,7 @@ class _DryRunResolver(GroundingResolver):
             height_px=40.0,
             matched_text=str(elem["name"]),
         )
+        return self._emit_resolved(resolved, target)
 
     def wait_for_target(
         self,
@@ -579,6 +749,20 @@ def run_job(
     pace: bool = typer.Option(False, "--pace", help="Use persona-keystroke and fatigue pacing."),
     local_ocr: bool = typer.Option(False, "--local-ocr", help="Enable local OCR fallback for grounding/verification."),
     out: Path | None = typer.Option(None, "--out", help="Write the run report JSON."),
+    session_trace: Path | None = typer.Option(
+        None,
+        "--session-trace",
+        help="Emit an authorised structured session trace with grounded target observations.",
+    ),
+    learning_workspace: Path | None = typer.Option(
+        None,
+        "--learning-workspace",
+        "--learn-workspace",
+        help=(
+            "Capture an authorised session trace and auto-ingest it into this "
+            "redacted draft-only learning workspace."
+        ),
+    ),
 ) -> None:
     """Execute a closed-loop office workflow over structured job records."""
     if live and not arm:
@@ -603,14 +787,14 @@ def run_job(
         raise typer.BadParameter(str(exc)) from exc
 
     if live and arm:
-        allowed = frozenset(a.lower() for a in allow)
-        allow_launch = bool(allow)
+        allowed = frozenset(_executable_name(a) for a in allow if a.strip())
+        allow_launch = bool(allowed)
     else:
         # Dry-run never launches processes, so allow workflow-mapped apps to
         # validate the whole plan without weakening the live policy.
         allowed = frozenset(
-            {a.lower() for a in allow}
-            | {exe.lower() for exe in office_workflow.apps.values()}
+            {_executable_name(a) for a in allow if a.strip()}
+            | {_executable_name(exe) for exe in office_workflow.apps.values()}
         )
         allow_launch = True
     policy = SafetyPolicy(
@@ -618,17 +802,47 @@ def run_job(
         allow_launch=allow_launch,
         kill_switch=kill_switch,
     )
-    backend: DryRunBackend | AgentBackend
+    raw_backend: ActuationBackend
+    ocr: OcrEngine | None = None
+    if live and arm:
+        raw_backend = AgentBackend(port=port, token=token)
+        ocr = create_default_ocr_engine() if local_ocr else None
+    else:
+        raw_backend = _DryRunBackendWithWindow(office_workflow.window)
+
+    recording: RecordingBackend | None = None
+    session_path: Path | None = None
+    if session_trace is not None or learning_workspace is not None:
+        session_path = session_trace or (
+            out.with_suffix(".session.json")
+            if out is not None
+            else Path("runs") / f"{office_workflow.id}.session.json"
+        )
+        legacy_trace = session_path.with_suffix(".trace.jsonl")
+        recording = RecordingBackend(
+            raw_backend,
+            legacy_trace,
+            session_trace=session_path,
+            authorised=True,
+            session_id=session_path.stem,
+            persona_id=persona.persona_id,
+        )
+        backend: ActuationBackend = recording
+    else:
+        backend = raw_backend
+
     resolver: GroundingResolver
     verifier: ScreenStateVerifier
     if live and arm:
-        backend = AgentBackend(port=port, token=token)
-        ocr = create_default_ocr_engine() if local_ocr else None
-        resolver = GroundingResolver(ocr_engine=ocr)
+        resolver = GroundingResolver(
+            ocr_engine=ocr,
+            on_resolved=recording.record_perception if recording is not None else None,
+        )
         verifier = ScreenStateVerifier(ocr_engine=ocr)
     else:
-        backend = _DryRunBackendWithWindow(office_workflow.window)
-        resolver = _DryRunResolver()
+        resolver = _DryRunResolver(
+            on_resolved=recording.record_perception if recording is not None else None
+        )
         verifier = _DryRunVerifier()
 
     runner = OfficeTaskRunner(
@@ -645,8 +859,10 @@ def run_job(
     try:
         report = runner.run(batch)
     finally:
-        if isinstance(backend, AgentBackend):
-            backend.close()
+        if recording is not None:
+            recording.close()
+        elif isinstance(raw_backend, AgentBackend):
+            raw_backend.close()
 
     table = Table(title=f"Office job {report.run_id}", show_header=True)
     table.add_column("metric")
@@ -666,6 +882,10 @@ def run_job(
         out.parent.mkdir(parents=True, exist_ok=True)
         out.write_text(report.model_dump_json(indent=2), encoding="utf-8")
         console.print(f"report written to [bold]{out}[/bold]")
+    if session_path is not None:
+        console.print(f"authorised session trace → {session_path}")
+    if learning_workspace is not None and session_path is not None:
+        _auto_ingest_trace(session_path, learning_workspace)
     if report.failed or report.aborted:
         raise typer.Exit(code=1)
 
@@ -793,10 +1013,49 @@ def mine(
     console.print(f"Artifacts written to [bold]{manifest}[/bold] (status: [yellow]draft[/yellow]).")
 
 
+def _discover_watch_traces(watch_dir: Path, pattern: str) -> list[Path]:
+    """Return candidate trace files in ``watch_dir`` excluding legacy op logs."""
+    if not watch_dir.is_dir():
+        return []
+    found: list[Path] = []
+    for path in sorted(watch_dir.glob(pattern)):
+        if not path.is_file():
+            continue
+        if path.name.endswith(".trace.jsonl"):
+            continue
+        if path.suffix.lower() not in (".json", ".jsonl"):
+            continue
+        found.append(path)
+    return found
+
+
 @app.command()
 def learn(
     traces: list[Path] = typer.Option(
-        ..., "--trace", exists=True, help="Authorised session trace JSON/JSONL (repeatable)."
+        [], "--trace", exists=True, help="Authorised session trace JSON/JSONL (repeatable)."
+    ),
+    watch: Path | None = typer.Option(
+        None,
+        "--watch",
+        "--watch-dir",
+        help="Loop mode: watch a directory and auto-ingest new authorised session traces.",
+    ),
+    pattern: str = typer.Option(
+        "*.json",
+        "--pattern",
+        help="Glob pattern used in --watch mode (e.g. '*.session.json').",
+    ),
+    poll_seconds: float = typer.Option(
+        2.0,
+        "--poll-seconds",
+        min=0.0,
+        help="Seconds to sleep between directory polls in --watch mode.",
+    ),
+    max_cycles: int | None = typer.Option(
+        None,
+        "--max-cycles",
+        min=1,
+        help="Maximum learning cycles to run in --watch mode (default: run until interrupted).",
     ),
     workspace: Path = typer.Option(
         Path("runs/learning"),
@@ -832,13 +1091,18 @@ def learn(
         help="Redact typed content and character keystrokes before storing learning traces.",
     ),
 ) -> None:
-    """Run one validation-gated self-learning cycle over authorised session traces.
+    """Run validation-gated self-learning cycles over authorised session traces.
 
     New traces are added to the workspace library, a challenger is mined on the
     training split, and it replaces the current model only if it improves
-    held-out coverage. Promoted models are always staged as drafts and still
-    require ``review-mined --approve`` before they can be executed.
+    held-out coverage. Pass ``--watch <dir>`` to run in loop mode and ingest
+    traces automatically as they appear. Promoted models are always staged as
+    drafts and still require ``review-mined --approve`` before they can be
+    executed.
     """
+    if not traces and watch is None:
+        raise typer.BadParameter("specify at least one --trace or a --watch directory")
+
     config = LearningConfig(
         validation_fraction=validation_fraction,
         min_improvement=min_improvement,
@@ -847,55 +1111,66 @@ def learn(
         redact_text=redact_text,
     )
     try:
-        loaded = load_session_traces(traces)
         loop = SelfLearningLoop(
             workspace,
             config=config,
             baseline_bundle=baseline,
         )
-        record = loop.run_cycle(loaded)
     except (ValueError, PermissionError, ArtifactValidationError) as exc:
         console.print(Panel(str(exc), title="Learning refused", border_style="red"))
         raise typer.Exit(code=2) from exc
 
-    table = Table(title=f"Self-learning cycle {record.cycle}", show_header=True)
-    table.add_column("metric")
-    table.add_column("value", justify="right")
-    table.add_row("outcome", record.outcome)
-    table.add_row("trace library", str(record.total_traces))
-    table.add_row("new traces", str(len(record.new_trace_ids)))
-    table.add_row("train sessions", str(len(record.train_sessions)))
-    table.add_row("validation sessions", str(len(record.validation_sessions)))
-    table.add_row("configurations evaluated", str(record.evaluated_candidates))
-    if record.candidate_evaluation is not None:
-        ev = record.candidate_evaluation
-        table.add_row("candidate score", f"{ev.score:.3f}")
-        table.add_row("  sequence coverage", f"{ev.sequence_coverage:.3f}")
-        table.add_row("  target coverage", f"{ev.target_coverage:.3f}")
-    if record.champion_evaluation is not None:
-        table.add_row("champion score", f"{record.champion_evaluation.score:.3f}")
-    if record.candidate_digest:
-        table.add_row("candidate digest", record.candidate_digest)
-    if record.current_path:
-        table.add_row("current model", str(workspace / record.current_path))
-    if record.candidate_path:
-        table.add_row("candidate saved", str(workspace / record.candidate_path))
-    if record.archived_previous:
-        table.add_row("previous archived", str(workspace / record.archived_previous))
-    console.print(table)
+    def _run_batch(paths: list[Path]) -> LearningCycleRecord:
+        try:
+            loaded = load_session_traces(paths)
+            record = loop.run_cycle(loaded)
+        except (ValueError, PermissionError, ArtifactValidationError) as exc:
+            console.print(Panel(str(exc), title="Learning refused", border_style="red"))
+            raise typer.Exit(code=2) from exc
+        _print_learning_record(record, workspace)
+        return record
 
-    if record.notes:
-        console.print(f"[dim]{record.notes}[/dim]")
-    if record.approval_required:
-        console.print(
-            "Next step: [bold]mimichost review-mined --path "
-            f"{workspace / 'current'} --approve --reviewer <name>[/bold]",
-            soft_wrap=True,
-        )
-        console.print(
-            "The learned model is a draft; it cannot execute until explicitly approved.",
-            soft_wrap=True,
-        )
+    cycles_run = 0
+    if traces:
+        _run_batch(traces)
+        cycles_run += 1
+
+    if watch is None:
+        return
+
+    watch.mkdir(parents=True, exist_ok=True)
+    seen: dict[Path, tuple[int, int]] = {}
+    console.print(
+        f"Watching [bold]{watch}[/bold] (pattern={pattern!r}, poll={poll_seconds}s) "
+        f"→ workspace [bold]{workspace}[/bold]"
+    )
+    try:
+        while max_cycles is None or cycles_run < max_cycles:
+            new_paths: list[Path] = []
+            for candidate in _discover_watch_traces(watch, pattern):
+                try:
+                    stat = candidate.stat()
+                except OSError:
+                    continue
+                sig = (stat.st_mtime_ns, stat.st_size)
+                resolved = candidate.resolve()
+                if seen.get(resolved) == sig:
+                    continue
+                seen[resolved] = sig
+                new_paths.append(candidate)
+
+            if new_paths:
+                _run_batch(new_paths)
+                cycles_run += 1
+                if max_cycles is not None and cycles_run >= max_cycles:
+                    break
+            elif max_cycles is not None and poll_seconds == 0:
+                break
+
+            if max_cycles is None or cycles_run < max_cycles:
+                time.sleep(poll_seconds)
+    except KeyboardInterrupt:
+        console.print(f"[dim]Watch loop stopped after {cycles_run} cycle(s).[/dim]")
 
 
 @app.command("review-mined")
@@ -1012,13 +1287,31 @@ def run_mined(
     day: str | None = typer.Option(None, "--day", help="YYYY-MM-DD (defaults to next workday)."),
     hours: float = typer.Option(0.5, "--hours", "-h", help="Session length in hours."),
     out: Path = typer.Option(Path("runs/mined_plan.json"), "--out", "-o", help="Where to write the plan."),
-    speed: float = typer.Option(0.0, "--speed", help="Replay speed after simulation (0 = do not replay)."),
+    speed: float = typer.Option(
+        0.0,
+        "--speed",
+        help="Replay speed after simulation (0 = skip replay unless trace capture is requested).",
+    ),
     include_distractions: bool = typer.Option(False, "--distractions", help="Include built-in distraction tasks."),
     live: bool = typer.Option(False, "--live", help="Replay against the Windows agent (requires --arm)."),
     arm: bool = typer.Option(False, "--arm", help="Confirm you are on an authorised lab host."),
     allow: list[str] = typer.Option([], "--allow", help="Executable allow-list entry (repeatable)."),
     port: int = typer.Option(8787, "--port", help="Agent TCP port."),
     token: str | None = typer.Option(None, "--token", help="Agent handshake token."),
+    session_trace: Path | None = typer.Option(
+        None,
+        "--session-trace",
+        help="Structured authorised session trace path (default: <out>.session.json); implies replay.",
+    ),
+    learning_workspace: Path | None = typer.Option(
+        None,
+        "--learning-workspace",
+        "--learn-workspace",
+        help=(
+            "Capture an authorised trace and auto-ingest it into this redacted "
+            "draft-only learning workspace (implies replay)."
+        ),
+    ),
 ) -> None:
     """Simulate and optionally replay approved mined workflows + UI target maps."""
     if live and not arm:
@@ -1062,20 +1355,24 @@ def run_mined(
         f"({len(plan.inputs):,} input events, {plan.duration_s / 60:.1f} min) → [bold]{out}[/bold]"
     )
 
-    if speed <= 0:
+    capture_requested = session_trace is not None or learning_workspace is not None
+    if speed <= 0 and not capture_requested:
         return
-    policy = SafetyPolicy(
-        allowed_executables=frozenset(a.lower() for a in allow),
-        allow_launch=bool(allow) and arm,
-        max_duration_s=hours * 3600.0 + 60,
-    )
+    if speed < 0:
+        raise typer.BadParameter("--speed must be >= 0")
+    if live and speed <= 0:
+        raise typer.BadParameter("--speed must be > 0 for live replay")
+    policy = _replay_safety_policy(p, allow, live=live, arm=arm, hours=hours)
     backend = AgentBackend(port=port, token=token) if live and arm else DryRunBackend()
-    trace = out.with_suffix(".trace.jsonl")
-    with RecordingBackend(backend, trace) as recording:
-        stats = replay_plan(plan, recording, persona=p, speed=speed, policy=policy)
-    console.print(
-        f"replayed {stats.commands:,} commands in {stats.wall_seconds:.1f}s "
-        f"({stats.moves:,} moves, {stats.keys:,} keys) → {trace}"
+    _replay_and_record(
+        plan,
+        p,
+        out=out,
+        speed=speed,
+        policy=policy,
+        backend=backend,
+        session_trace=session_trace,
+        learning_workspace=learning_workspace,
     )
 
 

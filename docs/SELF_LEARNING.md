@@ -149,12 +149,27 @@ mimichost review-mined --path runs/learning/current --approve --reviewer alice
 
 # Simulate/replay the approved learned model exactly like any mined bundle
 mimichost run-mined --artifacts runs/learning/current --hours 0.5 --out runs/learned_plan.json
+
+# Capture an authorised trace from replay/office runs (with mouse moves & targets)
+# and automatically ingest it into the redacted draft-only workspace
+mimichost simulate --hours 0.5 --session-trace runs/sim.session.json \
+    --learning-workspace runs/learning
+mimichost run-job --workflow examples/office/invoice_workflow.json \
+    --jobs examples/office/invoices.csv --learning-workspace runs/learning
+
+# Or run the learner in loop mode to watch a directory of arriving traces
+mimichost learn --watch runs/inbox --pattern "*.session.json" \
+    --poll-seconds 2 --workspace runs/learning
 ```
 
 Useful options:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
+| `--watch` / `--watch-dir` | none | Loop mode: poll a directory and auto-ingest new authorised traces. |
+| `--pattern` | `*.json` | Glob pattern used in `--watch` mode (skips `*.trace.jsonl`). |
+| `--poll-seconds` | `2.0` | Delay between polls in `--watch` mode. |
+| `--max-cycles` | unlimited | Optional upper bound on learning cycles in `--watch` mode. |
 | `--baseline <bundle>` | none | Seed an empty workspace's `current/` with an existing bundle. |
 | `--validation-fraction` | `0.25` | Held-out session fraction (0.1–0.5). |
 | `--min-validation-score` | `0.35` | Absolute score floor for staging a challenger. |

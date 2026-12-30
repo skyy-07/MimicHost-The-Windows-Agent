@@ -13,7 +13,7 @@ import math
 from dataclasses import dataclass
 from functools import lru_cache
 
-__all__ = ["QWERTY", "KeyPos", "char_to_keys"]
+__all__ = ["QWERTY", "KeyPos", "char_to_keys", "shifted_char"]
 
 #: Rows are listed top-down.  The float is the x-offset of the row's first key
 #: (stagger), in key units.
@@ -47,6 +47,7 @@ _SHIFTED: dict[str, str] = {
     "{": "[", "}": "]", "|": "\\", ":": ";", '"': "'", "<": ",",
     ">": ".", "?": "/", "~": "`",
 }
+_SHIFTED_CHARS: dict[str, str] = {base: shifted for shifted, base in _SHIFTED.items()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -152,6 +153,11 @@ def char_to_keys(ch: str) -> tuple[str, bool]:
     if ch in default_layout().positions:
         return (ch, False)
     return (ch, False)
+
+
+def shifted_char(key: str) -> str | None:
+    """Return the shifted character produced by ``key``, if one exists."""
+    return _SHIFTED_CHARS.get(key)
 
 
 QWERTY_LAYOUT = default_layout()

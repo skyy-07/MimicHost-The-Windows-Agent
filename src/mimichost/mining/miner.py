@@ -27,6 +27,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from mimichost.kinematics.layout import shifted_char
 from mimichost.mining.artifacts import (
     ApprovalRecord,
     MinedBundle,
@@ -39,6 +40,7 @@ from mimichost.mining.trace import (
     SessionTraceEvent,
     TargetIdentity,
     TraceEventKind,
+    printable_key_char,
     slugify_identifier,
 )
 from mimichost.models import ActionKind, ActionSpec, AppKind, TaskNode, WorkflowTemplate, clamp
@@ -266,6 +268,17 @@ def _normalise_events(
     current_title: str | None = None
     typing_buf: list[SessionTraceEvent] = []
 
+    def typed_char(ev: SessionTraceEvent) -> str:
+        ch = printable_key_char(ev.key) or ""
+        modifiers = ev.metadata.get("modifiers", ())
+        if "shift" in modifiers:
+            if ch.isalpha():
+                return ch.upper()
+            shifted = shifted_char(ch)
+            if shifted is not None:
+                return shifted
+        return ch
+
     def flush_typing() -> None:
         if not typing_buf:
             return
@@ -274,7 +287,7 @@ def _normalise_events(
         else:
             first = typing_buf[0]
             last = typing_buf[-1]
-            combined = "".join(ev.key or "" for ev in typing_buf)
+            combined = "".join(typed_char(ev) for ev in typing_buf)
             out.append(
                 SessionTraceEvent(
                     t_ms=first.t_ms,
@@ -305,12 +318,7 @@ def _normalise_events(
             continue
 
         # Coalesce printable single-character press_key runs.
-        if (
-            ev.kind is TraceEventKind.PRESS_KEY
-            and ev.key is not None
-            and len(ev.key) == 1
-            and ev.key.isprintable()
-        ):
+        if ev.kind is TraceEventKind.PRESS_KEY and printable_key_char(ev.key) is not None:
             enriched_key = ev.model_copy(
                 update={"app": current_app, "window_title": current_title}
             )

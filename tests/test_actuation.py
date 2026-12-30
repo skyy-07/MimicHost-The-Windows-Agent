@@ -296,3 +296,159 @@ class TestReplay:
 
         dry = DryRunBackend()
         assert dry.wait_for_element(name="Missing", timeout_s=0.01, poll_s=0.01) is None
+
+
+class TestRecordingBackendTraceCapture:
+    def test_captures_mouse_move_target_boundary_and_key_timing(self, tmp_path: Path) -> None:
+        from mimichost.mining import TraceEventKind, load_session_trace, mine_session
+
+        jsonl = tmp_path / "cmd.trace.jsonl"
+        session_path = tmp_path / "session.json"
+        with RecordingBackend(
+            DryRunBackend(),
+            jsonl,
+            session_trace=session_path,
+            authorised=True,
+            session_id="rec-1",
+            persona_id="P-01",
+        ) as rec:
+            rec.set_trace_time(0.0)
+            rec.record_task_boundary(label="job-1")
+            rec.launch(r"C:\Windows\notepad.exe")
+
+            rec.set_trace_time(100.0)
+            rec.move(0.25, 0.50)
+            rec.set_trace_time(180.0)
+            rec.record_target_observation(label="editor", x=0.25, y=0.50, source="heuristic")
+            rec.button("left", True, 0.25, 0.50)
+            rec.set_trace_time(240.0)
+            rec.button("left", False, 0.25, 0.50)
+
+            # Shifted letter + space + lowercase + punctuation -> "H i"
+            rec.set_trace_time(400.0)
+            rec.key("shift", True)
+            rec.set_trace_time(420.0)
+            rec.key("h", True)
+            rec.set_trace_time(490.0)
+            rec.key("h", False)
+            rec.set_trace_time(510.0)
+            rec.key("shift", False)
+
+            rec.set_trace_time(600.0)
+            rec.key("space", True)
+            rec.set_trace_time(660.0)
+            rec.key("space", False)
+
+            rec.set_trace_time(740.0)
+            rec.key("i", True)
+            rec.set_trace_time(810.0)
+            rec.key("i", False)
+
+            # Ctrl+S chord -> HOTKEY
+            rec.set_trace_time(1000.0)
+            rec.key("ctrl", True)
+            rec.set_trace_time(1030.0)
+            rec.key("s", True)
+            rec.set_trace_time(1110.0)
+            rec.key("s", False)
+            rec.set_trace_time(1150.0)
+            rec.key("ctrl", False)
+
+            # Unreleased key should be flushed on close()
+            rec.set_trace_time(1300.0)
+            rec.key("a", True)
+            rec.set_trace_time(1350.0)
+
+        trace = load_session_trace(session_path)
+        assert trace.authorised is True
+        assert trace.session_id == "rec-1"
+        assert trace.persona_id == "P-01"
+        assert [ev.t_ms for ev in trace.events] == sorted(ev.t_ms for ev in trace.events)
+
+        kinds = [ev.kind for ev in trace.events]
+        assert TraceEventKind.TASK_BOUNDARY in kinds
+        assert TraceEventKind.MOUSE_MOVE in kinds
+        assert TraceEventKind.TARGET_OBSERVED in kinds
+        assert TraceEventKind.HOTKEY in kinds
+
+        moves = [ev for ev in trace.events if ev.kind is TraceEventKind.MOUSE_MOVE]
+        assert len(moves) == 1
+        assert moves[0].x == pytest.approx(0.25)
+        assert moves[0].y == pytest.approx(0.50)
+
+        targets = [ev for ev in trace.events if ev.kind is TraceEventKind.TARGET_OBSERVED]
+        assert len(targets) == 1
+        assert targets[0].target is not None
+        assert targets[0].target.label == "editor"
+        assert targets[0].target.source == "heuristic"
+
+        hotkeys = [ev for ev in trace.events if ev.kind is TraceEventKind.HOTKEY]
+        assert len(hotkeys) == 1
+        assert hotkeys[0].keys == ("ctrl", "s")
+        assert hotkeys[0].duration_ms == pytest.approx(110.0)
+
+        presses = [ev for ev in trace.events if ev.kind is TraceEventKind.PRESS_KEY]
+        by_key = {ev.key: ev for ev in presses}
+        assert by_key["h"].metadata.get("modifiers") == ["shift"]
+        assert by_key["h"].duration_ms == pytest.approx(70.0)
+        assert by_key["space"].duration_ms == pytest.approx(60.0)
+        assert by_key["a"].duration_ms == pytest.approx(50.0)
+
+        # Ensure mining coalesces shifted chars + "space" cleanly.
+        from mimichost.mining import MiningConfig
+        from mimichost.mining.miner import _normalise_events
+
+        cfg = MiningConfig(
+            min_region_support=1,
+            min_node_support=1,
+            min_edge_support=1,
+            min_workflow_support=1,
+            redact_text=False,
+        )
+        bundle = mine_session(trace, config=cfg)
+        assert bundle.ui_map.apps
+        normalised = _normalise_events(trace, cfg)
+        typed_texts = [ev.text for ev in normalised if ev.kind is TraceEventKind.TYPE_TEXT]
+        assert "H i" in typed_texts
+
+    def test_replay_plan_before_event_hook(self, persona: Persona, tmp_path: Path) -> None:
+        plan = _plan(
+            [
+                InputEvent(t_ms=0.0, kind=InputKind.MOUSE_MOVE, x=0.1, y=0.2, label="search_box"),
+                InputEvent(
+                    t_ms=50.0,
+                    kind=InputKind.MOUSE_DOWN,
+                    x=0.1,
+                    y=0.2,
+                    button="left",
+                    label="search_box",
+                ),
+                InputEvent(t_ms=110.0, kind=InputKind.MOUSE_UP, x=0.1, y=0.2, button="left"),
+            ],
+            persona,
+        )
+        seen: list[tuple[int, InputKind]] = []
+        session_path = tmp_path / "hook.session.json"
+        with RecordingBackend(
+            DryRunBackend(),
+            tmp_path / "hook.trace.jsonl",
+            session_trace=session_path,
+            authorised=True,
+        ) as rec:
+
+            def _before(ev: InputEvent, idx: int) -> None:
+                rec.set_trace_time(ev.t_ms)
+                seen.append((idx, ev.kind))
+                if ev.kind is InputKind.MOUSE_DOWN and ev.label:
+                    rec.record_target_observation(label=ev.label, x=ev.x, y=ev.y)
+
+            replay_plan(plan, rec, persona=persona, speed=0.0, before_event=_before)
+
+        assert seen == [
+            (0, InputKind.MOUSE_MOVE),
+            (1, InputKind.MOUSE_DOWN),
+            (2, InputKind.MOUSE_UP),
+        ]
+        trace = rec.build_session_trace()
+        assert any(ev.t_ms == pytest.approx(50.0) and ev.target is not None for ev in trace.events)
+        assert any(ev.t_ms == pytest.approx(0.0) and ev.kind.value == "mouse_move" for ev in trace.events)

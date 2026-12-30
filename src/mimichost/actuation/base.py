@@ -127,6 +127,10 @@ class ActuationBackend(ABC):
     @abstractmethod
     def execute(self, op: str, **args: Any) -> dict[str, Any]: ...
 
+    def record_task_boundary(self, label: str = "") -> None:
+        """Optional observer hook for recording wrappers; other backends ignore it."""
+        return None
+
     def move(self, x: float, y: float) -> dict[str, Any]:
         self.stats.moves += 1
         return self.execute("move", x=x, y=y)
@@ -392,14 +396,28 @@ class DryRunBackend(ActuationBackend):
 # Recording wrapper
 # --------------------------------------------------------------------------- #
 
+_MODIFIER_KEYS = frozenset({"ctrl", "control", "alt", "win", "meta", "cmd", "command", "super"})
+
+
+@dataclass(slots=True)
+class _PendingKey:
+    """A logical key hold awaiting its key-up event."""
+
+    down_t: float
+    shift_held: bool = False
+    modifiers: tuple[str, ...] = ()
+    start_t: float = 0.0
+
 
 class RecordingBackend(ActuationBackend):
     """Transparent wrapper that appends every command to a JSONL file.
 
     When ``session_trace`` (or ``record_session=True``) is supplied, it also
     captures a structured :class:`~mimichost.mining.SessionTrace` enriched with
-    timings, active window titles, UIA element identities, and perception
-    observations while preserving the legacy ``{"op": op, **args}`` JSONL log.
+    pointer trajectories (``mouse_move``), key press durations and modifier
+    chords, active window titles, UIA element identities, and grounded
+    perception observations while preserving the legacy
+    ``{"op": op, **args}`` JSONL log.
     """
 
     def __init__(
@@ -428,13 +446,34 @@ class RecordingBackend(ActuationBackend):
         self._persona_id = persona_id
         self._desktop = desktop
         self._clock_fn = clock_fn
+        self._pinned_trace_ms: float | None = None
         self._trace_origin = time.monotonic()
         self._session_events: list[SessionTraceEvent] = []
         self._current_app: AppKind | None = None
         self._current_window: str | None = None
         self._mouse_down_at: dict[str, tuple[float, float | None, float | None]] = {}
+        # Key-down timestamps are kept until key-up so PRESS_KEY carries the
+        # full hold duration; modifier chords become HOTKEY events.  Per-key
+        # queues preserve overlapping presses (fast repeats / rolling keys).
+        # Each modifier entry is (down_t, used_in_chord_or_shifted_key).
+        self._modifier_downs: dict[str, list[tuple[float, bool]]] = {}
+        self._key_down_at: dict[str, list[_PendingKey]] = {}
+        self._shift_downs: list[tuple[float, bool]] = []
+
+    def set_trace_time(self, t_ms: float) -> None:
+        """Pin session-trace timestamps to an external timeline (e.g. replay ``t_ms``).
+
+        Replay with ``speed <= 0`` executes commands in a tight loop, so wall
+        clock deltas collapse to near zero.  The CLI calls this before each
+        dispatched :class:`~mimichost.models.InputEvent` so captured hold
+        durations, pointer trajectories, and idle gaps retain the plan's
+        run-relative timing.
+        """
+        self._pinned_trace_ms = max(0.0, float(t_ms))
 
     def _trace_ms(self) -> float:
+        if self._pinned_trace_ms is not None:
+            return self._pinned_trace_ms
         if self._clock_fn is not None:
             return max(0.0, float(self._clock_fn()))
         return max(0.0, (time.monotonic() - self._trace_origin) * 1000.0)
@@ -444,6 +483,72 @@ class RecordingBackend(ActuationBackend):
         if not self._record_session:
             return
         self._session_events.append(event)
+
+    def record_task_boundary(self, label: str = "") -> None:
+        """Mark a task/job boundary so mining can segment repeated work items."""
+        if not self._record_session:
+            return
+        from mimichost.mining.trace import SessionTraceEvent, TraceEventKind
+
+        self._session_events.append(
+            SessionTraceEvent(
+                t_ms=self._trace_ms(),
+                kind=TraceEventKind.TASK_BOUNDARY,
+                app=self._current_app,
+                window_title=self._current_window,
+                metadata={"label": label} if label else {},
+            )
+        )
+
+    def record_target_observation(
+        self,
+        *,
+        label: str,
+        x: float | None = None,
+        y: float | None = None,
+        source: str = "heuristic",
+        automation_id: str | None = None,
+        confidence: float = 0.85,
+    ) -> None:
+        """Record a target observation derived from replay metadata.
+
+        Used by CLI replay to attach the workflow UI-region key (carried on
+        :class:`~mimichost.models.InputEvent.label`) to pointer actions when no
+        live :class:`GroundingResolver` is in the loop. Live and office runs
+        should prefer :meth:`record_perception` with real UIA/OCR/vision output.
+        """
+        if not self._record_session or not label:
+            return
+        from mimichost.mining.trace import (
+            SessionTraceEvent,
+            TargetIdentity,
+            TraceEventKind,
+        )
+
+        nx = max(0.0, min(1.0, float(x))) if x is not None else None
+        ny = max(0.0, min(1.0, float(y))) if y is not None else None
+        bbox = (nx, ny, 0.04, 0.025) if nx is not None and ny is not None else None
+        target_source = source if source in ("uia", "ocr", "vision", "heuristic", "manual") else "heuristic"
+        target = TargetIdentity(
+            source=target_source,  # type: ignore[arg-type]
+            name=label,
+            label=label,
+            automation_id=automation_id or None,
+            bbox=bbox,
+            confidence=max(0.0, min(1.0, confidence)),
+            matched_text=label,
+        )
+        self._session_events.append(
+            SessionTraceEvent(
+                t_ms=self._trace_ms(),
+                kind=TraceEventKind.TARGET_OBSERVED,
+                app=self._current_app,
+                window_title=self._current_window,
+                x=nx,
+                y=ny,
+                target=target,
+            )
+        )
 
     def record_perception(self, grounded: Any, spec: Any | None = None) -> None:
         """Record a grounded UIA/OCR/vision target observation on the trace."""
@@ -460,17 +565,23 @@ class RecordingBackend(ActuationBackend):
         )
         self._session_events.append(ev)
 
+    def __enter__(self) -> RecordingBackend:
+        return self
+
     def build_session_trace(self) -> SessionTrace:
         """Build the captured :class:`SessionTrace` from recorded events."""
         from mimichost.mining.trace import SessionTrace
 
+        # Key-up events carry the original key-down timestamp, so sort stably
+        # to keep the exported trace chronological for auditing and redaction.
+        ordered = sorted(self._session_events, key=lambda event: event.t_ms)
         return SessionTrace(
             session_id=self._session_id,
             authorised=self._authorised,
             persona_id=self._persona_id,
             source="recording_backend",
             desktop=self._desktop,
-            events=tuple(self._session_events),
+            events=tuple(ordered),
         )
 
     def execute(self, op: str, **args: Any) -> dict[str, Any]:
@@ -487,6 +598,170 @@ class RecordingBackend(ActuationBackend):
         if self._record_session:
             self._capture_session_event(op, args, response, t_ms)
         return response
+
+    def _emit_press_key(
+        self,
+        key: str,
+        down_t: float,
+        up_t: float,
+        *,
+        modifiers: tuple[str, ...] = (),
+        modifier_key: bool = False,
+    ) -> None:
+        from mimichost.mining.trace import SessionTraceEvent, TraceEventKind
+
+        metadata: dict[str, Any] = {}
+        if modifiers:
+            metadata["modifiers"] = list(modifiers)
+        if modifier_key:
+            metadata["modifier"] = True
+        self._session_events.append(
+            SessionTraceEvent(
+                t_ms=down_t,
+                duration_ms=max(0.0, up_t - down_t),
+                kind=TraceEventKind.PRESS_KEY,
+                app=self._current_app,
+                window_title=self._current_window,
+                key=key,
+                metadata=metadata,
+            )
+        )
+
+    def _active_modifiers(self) -> list[tuple[str, float]]:
+        active: list[tuple[str, float]] = []
+        for name, downs in self._modifier_downs.items():
+            if downs:
+                active.append((name, downs[0][0]))
+        return sorted(active, key=lambda item: (item[1], item[0]))
+
+    def _mark_active_modifiers_used(self) -> None:
+        for name, downs in list(self._modifier_downs.items()):
+            if downs:
+                self._modifier_downs[name] = [(down_t, True) for down_t, _ in downs]
+        if self._shift_downs:
+            self._shift_downs = [(down_t, True) for down_t, _ in self._shift_downs]
+
+    def _capture_key_event(self, args: dict[str, Any], t_ms: float) -> None:
+        from mimichost.mining.trace import SessionTraceEvent, TraceEventKind
+
+        key = str(args.get("key", ""))
+        if not key:
+            return
+        down = bool(args.get("down", False))
+
+        # Shift is recorded as modifier metadata on the produced key/chord
+        # rather than as standalone PRESS_KEY noise around every capital.  A
+        # shift tap that produces no key is still preserved on release.
+        if key == "shift":
+            if down:
+                self._shift_downs.append((t_ms, False))
+            elif self._shift_downs:
+                down_t, used = self._shift_downs.pop(0)
+                if not used:
+                    self._emit_press_key(key, down_t, t_ms, modifier_key=True)
+            return
+
+        if key in _MODIFIER_KEYS:
+            if down:
+                self._modifier_downs.setdefault(key, []).append((t_ms, False))
+                return
+            downs = self._modifier_downs.get(key)
+            if not downs:
+                return
+            down_t, used = downs.pop(0)
+            if not downs:
+                self._modifier_downs.pop(key, None)
+            if not used:
+                self._emit_press_key(key, down_t, t_ms, modifier_key=True)
+            return
+
+        if down:
+            active = self._active_modifiers()
+            mods = tuple(name for name, _ in active)
+            shift_held = bool(self._shift_downs)
+            starts = [t_ms, *(down for _, down in active)]
+            if shift_held:
+                starts.append(self._shift_downs[0][0])
+            # Mark every currently held modifier as consumed by this key so
+            # its eventual key-up does not also look like a standalone tap.
+            if mods or shift_held:
+                self._mark_active_modifiers_used()
+            self._key_down_at.setdefault(key, []).append(
+                _PendingKey(
+                    down_t=t_ms,
+                    shift_held=shift_held,
+                    modifiers=mods,
+                    start_t=min(starts),
+                )
+            )
+            return
+
+        presses = self._key_down_at.get(key)
+        if not presses:
+            return
+        pending = presses.pop(0)
+        if not presses:
+            self._key_down_at.pop(key, None)
+        if pending.modifiers:
+            chord = list(pending.modifiers)
+            if pending.shift_held:
+                chord.append("shift")
+            chord.append(key)
+            self._session_events.append(
+                SessionTraceEvent(
+                    t_ms=pending.start_t,
+                    duration_ms=max(0.0, t_ms - pending.start_t),
+                    kind=TraceEventKind.HOTKEY,
+                    app=self._current_app,
+                    window_title=self._current_window,
+                    keys=tuple(chord),
+                )
+            )
+            return
+        modifiers = ("shift",) if pending.shift_held else ()
+        self._emit_press_key(key, pending.down_t, t_ms, modifiers=modifiers)
+
+    def _flush_pending_keys(self, t_ms: float) -> None:
+        for key, presses in sorted(
+            self._key_down_at.items(),
+            key=lambda item: (min(p.down_t for p in item[1]), item[0]),
+        ):
+            for pending in presses:
+                up_t = max(t_ms, pending.down_t)
+                if pending.modifiers:
+                    chord = list(pending.modifiers)
+                    if pending.shift_held:
+                        chord.append("shift")
+                    chord.append(key)
+                    from mimichost.mining.trace import SessionTraceEvent, TraceEventKind
+
+                    self._session_events.append(
+                        SessionTraceEvent(
+                            t_ms=pending.start_t,
+                            duration_ms=max(0.0, up_t - pending.start_t),
+                            kind=TraceEventKind.HOTKEY,
+                            app=self._current_app,
+                            window_title=self._current_window,
+                            keys=tuple(chord),
+                        )
+                    )
+                else:
+                    self._emit_press_key(
+                        key,
+                        pending.down_t,
+                        up_t,
+                        modifiers=("shift",) if pending.shift_held else (),
+                    )
+        self._key_down_at.clear()
+        for key, downs in sorted(self._modifier_downs.items()):
+            for down_t, used in downs:
+                if not used:
+                    self._emit_press_key(key, down_t, max(t_ms, down_t), modifier_key=True)
+        self._modifier_downs.clear()
+        for down_t, used in self._shift_downs:
+            if not used:
+                self._emit_press_key("shift", down_t, max(t_ms, down_t), modifier_key=True)
+        self._shift_downs.clear()
 
     def _capture_session_event(
         self,
@@ -560,6 +835,23 @@ class RecordingBackend(ActuationBackend):
                     )
             return
 
+        if op == "move":
+            raw_x = args.get("x")
+            raw_y = args.get("y")
+            nx = max(0.0, min(1.0, float(raw_x))) if isinstance(raw_x, (int, float)) else None
+            ny = max(0.0, min(1.0, float(raw_y))) if isinstance(raw_y, (int, float)) else None
+            self._session_events.append(
+                SessionTraceEvent(
+                    t_ms=t_ms,
+                    kind=TraceEventKind.MOUSE_MOVE,
+                    app=self._current_app,
+                    window_title=self._current_window,
+                    x=nx,
+                    y=ny,
+                )
+            )
+            return
+
         if op == "button":
             btn = str(args.get("button", "left"))
             if btn not in ("left", "right", "middle"):
@@ -599,18 +891,8 @@ class RecordingBackend(ActuationBackend):
             )
             return
 
-        if op == "key" and bool(args.get("down", False)):
-            key_name = str(args.get("key", ""))
-            if key_name:
-                self._session_events.append(
-                    SessionTraceEvent(
-                        t_ms=t_ms,
-                        kind=TraceEventKind.PRESS_KEY,
-                        app=self._current_app,
-                        window_title=self._current_window,
-                        key=key_name,
-                    )
-                )
+        if op == "key":
+            self._capture_key_event(args, t_ms)
             return
 
         if op == "text":
@@ -743,6 +1025,8 @@ class RecordingBackend(ActuationBackend):
         )
 
     def close(self) -> None:
+        if self._record_session:
+            self._flush_pending_keys(self._trace_ms())
         if self.session_trace_path is not None:
             from mimichost.mining.trace import save_session_trace
 
@@ -844,6 +1128,7 @@ def replay_plan(
     state_verifier: ScreenStateVerifierLike | None = None,
     verify_screen_transitions: bool = False,
     abort_on_state_error: bool = True,
+    before_event: Callable[[InputEvent, int], None] | None = None,
     on_event: Callable[[InputEvent, int], None] | None = None,
 ) -> BackendStats:
     """Replay a plan through ``backend`` at ``speed`` x real time.
@@ -857,7 +1142,10 @@ def replay_plan(
     boundaries (``APP_LAUNCH``, ``APP_SWITCH``, ``MARK``) before continuing.
     Failures are recorded in ``backend.stats.errors`` and, with the default
     ``abort_on_state_error=True``, raise :class:`ScreenStateTransitionError`
-    so the next workflow step is never dispatched.  Returns the backend's
+    so the next workflow step is never dispatched.  ``before_event`` runs just
+    before each event is dispatched (useful for pinning
+    :meth:`RecordingBackend.set_trace_time` and recording replay target
+    metadata), while ``on_event`` runs after dispatch.  Returns the backend's
     counters.
     """
     if policy is not None:
@@ -881,6 +1169,8 @@ def replay_plan(
                 else:
                     time.sleep(remaining)
                 remaining = target - time.monotonic()
+        if before_event is not None:
+            before_event(ev, index)
         try:
             _dispatch(
                 backend,

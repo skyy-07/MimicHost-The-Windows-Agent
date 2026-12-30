@@ -35,6 +35,7 @@ __all__ = [
     "infer_app_kind",
     "load_session_trace",
     "load_session_traces",
+    "printable_key_char",
     "redact_session_trace",
     "save_session_trace",
     "slugify_identifier",
@@ -51,6 +52,7 @@ APP_KEYWORDS: tuple[tuple[str, AppKind], ...] = (
     ("sheet", AppKind.SPREADSHEET),
     ("winword", AppKind.WORD_PROCESSOR),
     ("word", AppKind.WORD_PROCESSOR),
+    ("notepad", AppKind.WORD_PROCESSOR),
     ("writer", AppKind.WORD_PROCESSOR),
     ("acrobat", AppKind.PDF_READER),
     ("sumatrapdf", AppKind.PDF_READER),
@@ -309,8 +311,22 @@ def redact_session_trace(
     return trace.model_copy(update={"events": tuple(out)})
 
 
+def printable_key_char(key: str | None) -> str | None:
+    """Return the character produced by a printable logical key, if any.
+
+    The actuation protocol spells the space bar as ``"space"``; traces and
+    typing runs represent it as a literal space so keyboard capture from replay
+    coalesces into the same text runs as observed typing.
+    """
+    if key == "space":
+        return " "
+    if key and len(key) == 1 and key.isprintable():
+        return key
+    return None
+
+
 def _is_printable_char_key(ev: SessionTraceEvent) -> bool:
-    return bool(ev.key and len(ev.key) == 1 and ev.key.isprintable())
+    return printable_key_char(ev.key) is not None
 
 
 def trace_event_from_grounded_target(
