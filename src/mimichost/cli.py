@@ -47,6 +47,8 @@ from mimichost.office import (
     OfficeTaskRunner,
     OfficeWorkflow,
     PaceConfig,
+    PopupPolicy,
+    RetryPolicy,
     load_jobs,
     load_workflow,
 )
@@ -70,6 +72,18 @@ from mimichost.persona import (
 )
 from mimichost.planner.loader import load_mined_catalog
 from mimichost.runner import SimulationConfig, SimulationRunner
+from mimichost.settings import (
+    ResolvedSettings,
+    SettingsError,
+    SettingsScope,
+    get_setting_value,
+    load_settings,
+    parse_setting_value,
+    reset_settings,
+    set_setting_value,
+    unset_setting_value,
+    validate_settings_file,
+)
 from mimichost.telemetry import (
     TelemetryStore,
     load_plan,
@@ -88,12 +102,34 @@ app = typer.Typer(
     rich_markup_mode="rich",
     help="MimicHost — neuromorphic Windows telemetry & persona simulation engine.",
 )
+settings_app = typer.Typer(
+    no_args_is_help=True,
+    add_completion=False,
+    rich_markup_mode="rich",
+    help="Inspect, update, and validate layered MimicHost settings/preferences.",
+)
+app.add_typer(settings_app, name="settings")
 console = Console()
 
 
 # --------------------------------------------------------------------------- #
 # helpers
 # --------------------------------------------------------------------------- #
+
+
+def _load_cli_settings() -> ResolvedSettings:
+    try:
+        return load_settings()
+    except SettingsError as exc:
+        console.print(Panel(str(exc), title="Settings error", border_style="red"))
+        raise typer.Exit(code=2) from exc
+
+
+def _resolve_scope(scope: str) -> SettingsScope:
+    norm = scope.strip().lower()
+    if norm not in ("user", "project"):
+        raise typer.BadParameter(f"scope must be 'user' or 'project', got {scope!r}")
+    return norm  # type: ignore[return-value]
 
 
 def _next_workday(p: Persona, from_day: date | None = None) -> date:
@@ -287,11 +323,13 @@ def version() -> None:
 @app.command()
 def personas(
     count: int = typer.Option(6, "--count", "-n", help="Cohort size."),
-    seed: int = typer.Option(20260101, "--seed", help="Generator seed."),
+    seed: int | None = typer.Option(None, "--seed", help="Generator seed (defaults to settings)."),
     as_json: bool = typer.Option(False, "--json", help="Emit JSON instead of a table."),
 ) -> None:
     """Generate a persona cohort and its communication graph."""
-    people = PersonaFactory(seed=seed).cohort(count)
+    s = _load_cli_settings().settings
+    effective_seed = seed if seed is not None else s.general.default_seed
+    people = PersonaFactory(seed=effective_seed).cohort(count)
     if as_json:
         console.print_json(json.dumps([p.model_dump(mode="json") for p in people], default=str))
         return
@@ -307,11 +345,11 @@ def fit_persona_cmd(
         exists=True,
         help="Consented RunPlan JSON, EVTX, CSV, JSONL file, or directory (repeatable).",
     ),
-    out: Path = typer.Option(
-        Path("runs/persona.json"),
+    out: Path | None = typer.Option(
+        None,
         "--out",
         "-o",
-        help="Output versioned persona profile JSON.",
+        help="Output versioned persona profile JSON (defaults to <out_dir>/persona.json).",
     ),
     consent_ref: str | None = typer.Option(
         None,
@@ -333,9 +371,9 @@ def fit_persona_cmd(
         "--persona-id",
         help="Optional calibrated persona identifier.",
     ),
-    fmt: str = typer.Option("auto", "--format", help="auto|plan|evtx|csv|jsonl"),
-    desktop_width: int = typer.Option(1920, "--desktop-width", min=320),
-    desktop_height: int = typer.Option(1080, "--desktop-height", min=240),
+    fmt: str | None = typer.Option(None, "--format", help="auto|plan|evtx|csv|jsonl"),
+    desktop_width: int | None = typer.Option(None, "--desktop-width", min=320),
+    desktop_height: int | None = typer.Option(None, "--desktop-height", min=240),
 ) -> None:
     """Fit a versioned, privacy-preserving persona profile from consented telemetry."""
     if not consent_ref or not consent_ref.strip() or not acknowledge_consent:
@@ -351,6 +389,12 @@ def fit_persona_cmd(
         )
         raise typer.Exit(code=2)
 
+    s = _load_cli_settings().settings
+    effective_out = out if out is not None else Path(s.general.default_out_dir) / "persona.json"
+    effective_fmt = fmt if fmt is not None else s.calibration.default_format
+    effective_w = desktop_width if desktop_width is not None else s.calibration.desktop_width
+    effective_h = desktop_height if desktop_height is not None else s.calibration.desktop_height
+
     try:
         profile = fit_persona_from_paths(
             inputs,
@@ -358,8 +402,8 @@ def fit_persona_cmd(
             acknowledge_consent=acknowledge_consent,
             source_id=source_id,
             persona_id=persona_id,
-            fmt=fmt,
-            desktop=(desktop_width, desktop_height),
+            fmt=effective_fmt,
+            desktop=(effective_w, effective_h),
         )
     except ConsentRequiredError as exc:
         console.print(Panel(str(exc), title="Consent gate", border_style="red"))
@@ -367,7 +411,7 @@ def fit_persona_cmd(
     except ValueError as exc:
         raise typer.BadParameter(str(exc)) from exc
 
-    save_profile(profile, out)
+    save_profile(profile, effective_out)
     table = Table(title=f"Calibrated persona {profile.persona_id} (schema {profile.schema_version})")
     table.add_column("parameter")
     table.add_column("value", justify="right")
@@ -383,7 +427,9 @@ def fit_persona_cmd(
         src = f"fallback ({diag.fallback_reason})" if diag.used_fallback else diag.method
         table.add_row(name, val_str, str(diag.sample_count), f"{diag.confidence:.2f}", src)
     console.print(table)
-    console.print(f"profile written to [bold]{out}[/bold] (source_id={profile.provenance.source_id})")
+    console.print(
+        f"profile written to [bold]{effective_out}[/bold] (source_id={profile.provenance.source_id})"
+    )
 
 
 @app.command()
@@ -395,20 +441,25 @@ def simulate(
         exists=True,
         help="Calibrated persona profile JSON (mutually exclusive with --persona).",
     ),
-    seed: int = typer.Option(20260101, "--seed", help="Cohort seed."),
+    seed: int | None = typer.Option(None, "--seed", help="Cohort seed (defaults to settings)."),
     run_seed: int | None = typer.Option(None, "--run-seed", help="Overrides the persona-derived RNG seed."),
     day: str | None = typer.Option(None, "--day", help="YYYY-MM-DD (defaults to next workday)."),
-    hours: float = typer.Option(2.0, "--hours", "-h", help="Session length in hours."),
-    out: Path = typer.Option(Path("runs/plan.json"), "--out", "-o", help="Where to write the plan."),
-    speed: float = typer.Option(
-        0.0,
+    hours: float | None = typer.Option(None, "--hours", "-h", help="Session length in hours."),
+    out: Path | None = typer.Option(None, "--out", "-o", help="Where to write the plan."),
+    speed: float | None = typer.Option(
+        None,
         "--speed",
         help="Replay speed after simulation (0 = skip replay unless trace capture is requested).",
+    ),
+    distractions: bool | None = typer.Option(
+        None,
+        "--distractions/--no-distractions",
+        help="Include micro-distractions (defaults to settings).",
     ),
     live: bool = typer.Option(False, "--live", help="Replay against the Windows agent (requires --arm)."),
     arm: bool = typer.Option(False, "--arm", help="Confirm you are on an authorised lab host."),
     allow: list[str] = typer.Option([], "--allow", help="Executable allow-list entry (repeatable)."),
-    port: int = typer.Option(8787, "--port", help="Agent TCP port."),
+    port: int | None = typer.Option(None, "--port", help="Agent TCP port (defaults to settings)."),
     token: str | None = typer.Option(None, "--token", help="Agent handshake token."),
     session_trace: Path | None = typer.Option(
         None,
@@ -428,6 +479,15 @@ def simulate(
     """Simulate a work session and optionally replay it."""
     if profile is not None and persona_id is not None:
         raise typer.BadParameter("pass either --profile or --persona, not both")
+    s = _load_cli_settings().settings
+    effective_seed = seed if seed is not None else s.general.default_seed
+    effective_hours = hours if hours is not None else s.general.default_hours
+    effective_out = out if out is not None else Path(s.general.default_out_dir) / "plan.json"
+    effective_speed = speed if speed is not None else s.agent.replay_speed
+    effective_port = port if port is not None else s.agent.port
+    effective_distractions = (
+        distractions if distractions is not None else s.general.include_distractions
+    )
     if profile is not None:
         try:
             loaded_profile = load_profile(profile)
@@ -438,15 +498,19 @@ def simulate(
             raise typer.BadParameter(str(exc)) from exc
         p = loaded_profile.to_persona()
     else:
-        p = _load_persona(persona_id, seed)
+        p = _load_persona(persona_id, effective_seed)
     d = date.fromisoformat(day) if day else _next_workday(p)
+    cfg = SimulationConfig(
+        desktop=(s.general.desktop_width, s.general.desktop_height),
+        include_distractions=effective_distractions,
+    )
     with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console) as prog:
         task = prog.add_task(f"Simulating {p.display_name} on {d} …", total=None)
-        runner = SimulationRunner(p, seed=run_seed)
-        plan = runner.run(day=d, duration_s=hours * 3600.0)
+        runner = SimulationRunner(p, seed=run_seed, config=cfg)
+        plan = runner.run(day=d, duration_s=effective_hours * 3600.0)
         prog.update(task, description="Simulation complete")
 
-    save_plan(plan, out)
+    save_plan(plan, effective_out)
     counts = plan.event_counts()
     table = Table(title=f"Run {plan.run_id}", show_header=True)
     table.add_column("metric")
@@ -459,11 +523,11 @@ def simulate(
     table.add_row("  mouse moves", f"{counts.get('mouse_move', 0):,}")
     table.add_row("  key events", f"{counts.get('key_down', 0) * 2:,}")
     table.add_row("timeline events", str(len(plan.events)))
-    table.add_row("plan written", str(out))
+    table.add_row("plan written", str(effective_out))
     console.print(table)
 
     capture_requested = session_trace is not None or learning_workspace is not None
-    if speed <= 0 and not capture_requested:
+    if effective_speed <= 0 and not capture_requested:
         return
     if live and not arm:
         console.print(
@@ -476,20 +540,20 @@ def simulate(
             )
         )
         raise typer.Exit(code=2)
-    if speed < 0:
+    if effective_speed < 0:
         raise typer.BadParameter("--speed must be >= 0")
-    if live and speed <= 0:
+    if live and effective_speed <= 0:
         raise typer.BadParameter("--speed must be > 0 for live replay")
 
-    policy = _replay_safety_policy(p, allow, live=live, arm=arm, hours=hours)
+    policy = _replay_safety_policy(p, allow, live=live, arm=arm, hours=effective_hours)
     backend = (
-        AgentBackend(port=port, token=token) if live and arm else DryRunBackend()
+        AgentBackend(port=effective_port, token=token) if live and arm else DryRunBackend()
     )
     _replay_and_record(
         plan,
         p,
-        out=out,
-        speed=speed,
+        out=effective_out,
+        speed=effective_speed,
         policy=policy,
         backend=backend,
         session_trace=session_trace,
@@ -501,21 +565,24 @@ def simulate(
 def score(
     run: Path = typer.Option(..., "--run", exists=True, help="Candidate plan JSON."),
     baseline: Path | None = typer.Option(None, "--baseline", exists=True, help="Reference plan JSON."),
-    baseline_seed: int = typer.Option(777, "--baseline-seed", help="Generate a reference run instead."),
-    baseline_hours: float = typer.Option(2.0, "--baseline-hours"),
+    baseline_seed: int | None = typer.Option(None, "--baseline-seed", help="Generate a reference run instead."),
+    baseline_hours: float | None = typer.Option(None, "--baseline-hours"),
     out: Path | None = typer.Option(None, "--out", help="Write the report JSON."),
 ) -> None:
     """Score a run against a reference session."""
+    s = _load_cli_settings().settings
+    effective_seed = baseline_seed if baseline_seed is not None else s.general.baseline_seed
+    effective_hours = baseline_hours if baseline_hours is not None else s.general.default_hours
     cand = load_plan(run)
     if baseline is not None:
         ref = load_plan(baseline)
         source = str(baseline)
     else:
-        p = _load_persona(None, baseline_seed)
-        ref = SimulationRunner(p, seed=baseline_seed).run(
-            day=cand.started_at.date(), duration_s=baseline_hours * 3600.0
+        p = _load_persona(None, effective_seed)
+        ref = SimulationRunner(p, seed=effective_seed).run(
+            day=cand.started_at.date(), duration_s=effective_hours * 3600.0
         )
-        source = f"synthetic-reference(seed={baseline_seed})"
+        source = f"synthetic-reference(seed={effective_seed})"
 
     report = score_plans(cand, ref, baseline_source=source)
     table = Table(title=f"Divergence report — {report.run_id}")
@@ -546,10 +613,12 @@ def score(
 @app.command()
 def ingest(
     path: Path = typer.Option(..., "--path", exists=True, help="EVTX, CSV or JSONL file."),
-    db: Path = typer.Option(Path("data/telemetry.duckdb"), "--db"),
+    db: Path | None = typer.Option(None, "--db", help="DuckDB path (defaults to settings)."),
     fmt: str = typer.Option("auto", "--format", help="auto|evtx|csv|jsonl"),
 ) -> None:
     """Normalise an event-log export into the DuckDB store."""
+    s = _load_cli_settings().settings
+    effective_db = db if db is not None else Path(s.general.default_db_path)
     suffix = path.suffix.lower()
     kind = fmt if fmt != "auto" else {"evtx": "evtx", ".evtx": "evtx", ".csv": "csv", ".jsonl": "jsonl"}.get(
         suffix, "jsonl"
@@ -561,10 +630,10 @@ def ingest(
     else:
         events = parse_jsonl(path)
 
-    with TelemetryStore(db) as store:
+    with TelemetryStore(effective_db) as store:
         n = store.insert(events)
         summary = store.summary()
-    table = Table(title=f"Ingested {n:,} events → {db}")
+    table = Table(title=f"Ingested {n:,} events → {effective_db}")
     table.add_column("channel")
     table.add_column("event id", justify="right")
     table.add_column("count", justify="right")
@@ -576,18 +645,21 @@ def ingest(
 @app.command()
 def export_telemetry(
     run: Path = typer.Option(..., "--run", exists=True),
-    out: Path = typer.Option(Path("runs/telemetry.jsonl"), "--out"),
-    seed: int = typer.Option(20260101, "--seed"),
+    out: Path | None = typer.Option(None, "--out", help="Output JSONL path (defaults to settings)."),
+    seed: int | None = typer.Option(None, "--seed", help="Cohort seed (defaults to settings)."),
 ) -> None:
     """Project a plan onto Sysmon-shaped events (for ingestion tests)."""
+    s = _load_cli_settings().settings
+    effective_out = out if out is not None else Path(s.general.default_out_dir) / "telemetry.jsonl"
+    effective_seed = seed if seed is not None else s.general.default_seed
     plan = load_plan(run)
-    p = _load_persona(plan.persona_id, seed)
+    p = _load_persona(plan.persona_id, effective_seed)
     events = plan_to_telemetry(plan, p)
-    out.parent.mkdir(parents=True, exist_ok=True)
-    with out.open("w", encoding="utf-8") as fh:
+    effective_out.parent.mkdir(parents=True, exist_ok=True)
+    with effective_out.open("w", encoding="utf-8") as fh:
         for e in events:
             fh.write(e.model_dump_json() + "\n")
-    console.print(f"wrote {len(events)} telemetry events → {out}")
+    console.print(f"wrote {len(events)} telemetry events → {effective_out}")
 
 
 class _DryRunResolver(GroundingResolver):
@@ -737,17 +809,17 @@ def run_job(
     workflow: Path = typer.Option(..., "--workflow", exists=True, help="JSON office workflow."),
     jobs: Path = typer.Option(..., "--jobs", exists=True, help="CSV/TSV/JSON/JSONL/XLSX/EML job input."),
     persona_id: str | None = typer.Option(None, "--persona", help="Persona id from the cohort."),
-    seed: int = typer.Option(20260101, "--seed", help="Persona cohort seed."),
+    seed: int | None = typer.Option(None, "--seed", help="Persona cohort seed (defaults to settings)."),
     limit: int | None = typer.Option(None, "--limit", min=1, help="Maximum records to process."),
     live: bool = typer.Option(False, "--live", help="Drive the Windows agent (requires --arm)."),
     arm: bool = typer.Option(False, "--arm", help="Confirm you are on an authorised lab host."),
     allow: list[str] = typer.Option([], "--allow", help="Executable allow-list entry (repeatable)."),
-    port: int = typer.Option(8787, "--port", help="Agent TCP port."),
+    port: int | None = typer.Option(None, "--port", help="Agent TCP port (defaults to settings)."),
     token: str | None = typer.Option(None, "--token", help="Agent handshake token."),
     kill_switch: Path | None = typer.Option(None, "--kill-switch", help="Abort when this file exists."),
-    speed: float = typer.Option(1.0, "--speed", help="Execution speed multiplier (0 = as fast as possible)."),
-    pace: bool = typer.Option(False, "--pace", help="Use persona-keystroke and fatigue pacing."),
-    local_ocr: bool = typer.Option(False, "--local-ocr", help="Enable local OCR fallback for grounding/verification."),
+    speed: float | None = typer.Option(None, "--speed", help="Execution speed multiplier (0 = as fast as possible)."),
+    pace: bool | None = typer.Option(None, "--pace/--no-pace", help="Use persona-keystroke and fatigue pacing."),
+    local_ocr: bool | None = typer.Option(None, "--local-ocr/--no-local-ocr", help="Enable local OCR fallback for grounding/verification."),
     out: Path | None = typer.Option(None, "--out", help="Write the run report JSON."),
     session_trace: Path | None = typer.Option(
         None,
@@ -779,7 +851,20 @@ def run_job(
     if not live and arm:
         console.print("[yellow]--arm ignored in dry-run mode (no live input is sent).[/yellow]")
 
-    persona = _load_persona(persona_id, seed)
+    resolved_settings = _load_cli_settings()
+    s = resolved_settings.settings
+    effective_seed = seed if seed is not None else s.general.default_seed
+    effective_port = port if port is not None else s.agent.port
+    effective_speed = speed if speed is not None else s.office.speed
+    effective_pace = pace if pace is not None else s.office.pace
+    if local_ocr is not None:
+        effective_local_ocr = local_ocr
+    elif resolved_settings.sources.get("office.local_ocr") in ("project", "user"):
+        effective_local_ocr = s.office.local_ocr
+    else:
+        effective_local_ocr = s.office.local_ocr or s.perception.local_ocr
+
+    persona = _load_persona(persona_id, effective_seed)
     office_workflow = _load_office_workflow(workflow)
     try:
         batch = load_jobs(jobs, limit=limit)
@@ -805,8 +890,8 @@ def run_job(
     raw_backend: ActuationBackend
     ocr: OcrEngine | None = None
     if live and arm:
-        raw_backend = AgentBackend(port=port, token=token)
-        ocr = create_default_ocr_engine() if local_ocr else None
+        raw_backend = AgentBackend(port=effective_port, token=token)
+        ocr = create_default_ocr_engine() if effective_local_ocr else None
     else:
         raw_backend = _DryRunBackendWithWindow(office_workflow.window)
 
@@ -852,9 +937,11 @@ def run_job(
         resolver=resolver,
         state_verifier=verifier,
         policy=policy,
-        pace=PaceConfig(enabled=pace, fatigue_pacing=pace),
-        speed=speed,
-        strict_templates=True,
+        retry=RetryPolicy(max_attempts=s.office.retry_max_attempts),
+        popup=PopupPolicy(recover=s.office.popup_recover),
+        pace=PaceConfig(enabled=effective_pace, fatigue_pacing=effective_pace),
+        speed=effective_speed,
+        strict_templates=s.office.strict_templates,
     )
     try:
         report = runner.run(batch)
@@ -980,26 +1067,44 @@ def _print_ui_map_table(ui_map: MinedUiMap, path: Path) -> None:
 @app.command()
 def mine(
     traces: list[Path] = typer.Option(..., "--trace", exists=True, help="Session trace JSON/JSONL (repeatable)."),
-    out_dir: Path = typer.Option(Path("runs/mined"), "--out-dir", "-o", help="Output directory for JSON artifacts."),
-    idle_gap_s: float = typer.Option(30.0, "--idle-gap-s", min=0.1, help="Idle gap (seconds) to split segments."),
-    min_workflow_support: int = typer.Option(2, "--min-support", min=1, help="Minimum workflow occurrences."),
-    min_node_support: int = typer.Option(2, "--min-node-support", min=1, help="Minimum node occurrences."),
-    min_edge_support: int = typer.Option(1, "--min-edge-support", min=1, help="Minimum edge occurrences."),
-    min_region_support: int = typer.Option(2, "--min-region-support", min=1, help="Minimum UI target observations."),
-    min_sequence_length: int = typer.Option(2, "--min-length", min=1, help="Minimum nodes per workflow."),
-    split_on_app: bool = typer.Option(False, "--split-on-app", help="Split segments on app transitions."),
-    redact_text: bool = typer.Option(False, "--redact-text", help="Replace typed text with placeholders."),
+    out_dir: Path | None = typer.Option(None, "--out-dir", "-o", help="Output directory for JSON artifacts."),
+    idle_gap_s: float | None = typer.Option(None, "--idle-gap-s", min=0.1, help="Idle gap (seconds) to split segments."),
+    min_workflow_support: int | None = typer.Option(None, "--min-support", min=1, help="Minimum workflow occurrences."),
+    min_node_support: int | None = typer.Option(None, "--min-node-support", min=1, help="Minimum node occurrences."),
+    min_edge_support: int | None = typer.Option(None, "--min-edge-support", min=1, help="Minimum edge occurrences."),
+    min_region_support: int | None = typer.Option(None, "--min-region-support", min=1, help="Minimum UI target observations."),
+    min_sequence_length: int | None = typer.Option(None, "--min-length", min=1, help="Minimum nodes per workflow."),
+    split_on_app: bool | None = typer.Option(None, "--split-on-app/--no-split-on-app", help="Split segments on app transitions."),
+    redact_text: bool | None = typer.Option(None, "--redact-text/--no-redact-text", help="Replace typed text with placeholders (default: true)."),
 ) -> None:
     """Mine workflow templates and UI regions from authorised session traces."""
+    s = _load_cli_settings().settings
+    effective_out_dir = out_dir if out_dir is not None else Path(s.general.default_out_dir) / "mined"
     cfg = MiningConfig(
-        idle_gap_ms=idle_gap_s * 1000.0,
-        min_workflow_support=min_workflow_support,
-        min_node_support=min_node_support,
-        min_edge_support=min_edge_support,
-        min_region_support=min_region_support,
-        min_sequence_length=min_sequence_length,
-        split_on_app_transition=split_on_app,
-        redact_text=redact_text,
+        idle_gap_ms=(idle_gap_s if idle_gap_s is not None else s.mining.idle_gap_s) * 1000.0,
+        min_workflow_support=(
+            min_workflow_support
+            if min_workflow_support is not None
+            else s.mining.min_workflow_support
+        ),
+        min_node_support=(
+            min_node_support if min_node_support is not None else s.mining.min_node_support
+        ),
+        min_edge_support=(
+            min_edge_support if min_edge_support is not None else s.mining.min_edge_support
+        ),
+        min_region_support=(
+            min_region_support if min_region_support is not None else s.mining.min_region_support
+        ),
+        min_sequence_length=(
+            min_sequence_length
+            if min_sequence_length is not None
+            else s.mining.min_sequence_length
+        ),
+        split_on_app_transition=(
+            split_on_app if split_on_app is not None else s.mining.split_on_app_transition
+        ),
+        redact_text=redact_text if redact_text is not None else s.mining.redact_text,
     )
     try:
         loaded = load_session_traces(traces)
@@ -1008,8 +1113,8 @@ def mine(
         console.print(Panel(str(exc), title="Mining refused", border_style="red"))
         raise typer.Exit(code=2) from exc
 
-    manifest = save_mined_artifacts(bundle, out_dir)
-    _print_mined_summary(bundle, out_dir)
+    manifest = save_mined_artifacts(bundle, effective_out_dir)
+    _print_mined_summary(bundle, effective_out_dir)
     console.print(f"Artifacts written to [bold]{manifest}[/bold] (status: [yellow]draft[/yellow]).")
 
 
@@ -1085,10 +1190,10 @@ def learn(
         24, "--max-candidates", min=1, max=128,
         help="Maximum mining configurations evaluated per cycle.",
     ),
-    redact_text: bool = typer.Option(
-        True,
+    redact_text: bool | None = typer.Option(
+        None,
         "--redact-text/--no-redact-text",
-        help="Redact typed content and character keystrokes before storing learning traces.",
+        help="Redact typed content and character keystrokes before storing learning traces (default: settings).",
     ),
 ) -> None:
     """Run validation-gated self-learning cycles over authorised session traces.
@@ -1103,12 +1208,15 @@ def learn(
     if not traces and watch is None:
         raise typer.BadParameter("specify at least one --trace or a --watch directory")
 
+    s = _load_cli_settings().settings
+    effective_redact_text = redact_text if redact_text is not None else s.mining.redact_text
+
     config = LearningConfig(
         validation_fraction=validation_fraction,
         min_improvement=min_improvement,
         min_validation_score=min_validation_score,
         max_candidates=max_candidates,
-        redact_text=redact_text,
+        redact_text=effective_redact_text,
     )
     try:
         loop = SelfLearningLoop(
@@ -1282,13 +1390,13 @@ def run_mined(
     ui_map: Path | None = typer.Option(None, "--ui-map", exists=True, help="Optional explicit UI map JSON."),
     template_id: str | None = typer.Option(None, "--template", help="Restrict execution to one template id."),
     persona_id: str | None = typer.Option(None, "--persona", help="Persona id from the cohort."),
-    seed: int = typer.Option(20260101, "--seed", help="Cohort seed."),
+    seed: int | None = typer.Option(None, "--seed", help="Cohort seed (defaults to settings)."),
     run_seed: int | None = typer.Option(None, "--run-seed", help="Overrides the persona-derived RNG seed."),
     day: str | None = typer.Option(None, "--day", help="YYYY-MM-DD (defaults to next workday)."),
     hours: float = typer.Option(0.5, "--hours", "-h", help="Session length in hours."),
-    out: Path = typer.Option(Path("runs/mined_plan.json"), "--out", "-o", help="Where to write the plan."),
-    speed: float = typer.Option(
-        0.0,
+    out: Path | None = typer.Option(None, "--out", "-o", help="Where to write the plan."),
+    speed: float | None = typer.Option(
+        None,
         "--speed",
         help="Replay speed after simulation (0 = skip replay unless trace capture is requested).",
     ),
@@ -1296,7 +1404,7 @@ def run_mined(
     live: bool = typer.Option(False, "--live", help="Replay against the Windows agent (requires --arm)."),
     arm: bool = typer.Option(False, "--arm", help="Confirm you are on an authorised lab host."),
     allow: list[str] = typer.Option([], "--allow", help="Executable allow-list entry (repeatable)."),
-    port: int = typer.Option(8787, "--port", help="Agent TCP port."),
+    port: int | None = typer.Option(None, "--port", help="Agent TCP port (defaults to settings)."),
     token: str | None = typer.Option(None, "--token", help="Agent handshake token."),
     session_trace: Path | None = typer.Option(
         None,
@@ -1326,6 +1434,12 @@ def run_mined(
         )
         raise typer.Exit(code=2)
 
+    s = _load_cli_settings().settings
+    effective_seed = seed if seed is not None else s.general.default_seed
+    effective_out = out if out is not None else Path(s.general.default_out_dir) / "mined_plan.json"
+    effective_speed = speed if speed is not None else s.agent.replay_speed
+    effective_port = port if port is not None else s.agent.port
+
     try:
         catalog = load_mined_catalog(
             artifacts,
@@ -1337,9 +1451,12 @@ def run_mined(
         console.print(Panel(str(exc), title="Approval gate", border_style="red"))
         raise typer.Exit(code=2) from exc
 
-    p = _load_persona(persona_id, seed)
+    p = _load_persona(persona_id, effective_seed)
     d = date.fromisoformat(day) if day else _next_workday(p)
-    cfg = SimulationConfig(include_distractions=include_distractions)
+    cfg = SimulationConfig(
+        desktop=(s.general.desktop_width, s.general.desktop_height),
+        include_distractions=include_distractions,
+    )
     runner = SimulationRunner(
         p,
         seed=run_seed,
@@ -1348,27 +1465,27 @@ def run_mined(
         ui_map=catalog.ui_map,
     )
     plan = runner.run(day=d, duration_s=hours * 3600.0)
-    save_plan(plan, out)
+    save_plan(plan, effective_out)
 
     console.print(
         f"Simulated {len(plan.workflow_ids)} approved mined workflow run(s) "
-        f"({len(plan.inputs):,} input events, {plan.duration_s / 60:.1f} min) → [bold]{out}[/bold]"
+        f"({len(plan.inputs):,} input events, {plan.duration_s / 60:.1f} min) → [bold]{effective_out}[/bold]"
     )
 
     capture_requested = session_trace is not None or learning_workspace is not None
-    if speed <= 0 and not capture_requested:
+    if effective_speed <= 0 and not capture_requested:
         return
-    if speed < 0:
+    if effective_speed < 0:
         raise typer.BadParameter("--speed must be >= 0")
-    if live and speed <= 0:
+    if live and effective_speed <= 0:
         raise typer.BadParameter("--speed must be > 0 for live replay")
     policy = _replay_safety_policy(p, allow, live=live, arm=arm, hours=hours)
-    backend = AgentBackend(port=port, token=token) if live and arm else DryRunBackend()
+    backend = AgentBackend(port=effective_port, token=token) if live and arm else DryRunBackend()
     _replay_and_record(
         plan,
         p,
-        out=out,
-        speed=speed,
+        out=effective_out,
+        speed=effective_speed,
         policy=policy,
         backend=backend,
         session_trace=session_trace,
@@ -1378,28 +1495,43 @@ def run_mined(
 
 @app.command()
 def demo(
-    hours: float = typer.Option(2.0, "--hours"),
-    out_dir: Path = typer.Option(Path("runs"), "--out-dir"),
-    seed: int = typer.Option(20260101, "--seed"),
+    hours: float | None = typer.Option(None, "--hours"),
+    out_dir: Path | None = typer.Option(None, "--out-dir"),
+    seed: int | None = typer.Option(None, "--seed"),
 ) -> None:
     """End-to-end demonstration: persona → simulation → score."""
-    people = PersonaFactory(seed=seed).cohort(4)
+    s = _load_cli_settings().settings
+    effective_hours = hours if hours is not None else s.general.default_hours
+    effective_out_dir = out_dir if out_dir is not None else Path(s.general.default_out_dir)
+    effective_seed = seed if seed is not None else s.general.default_seed
+
+    people = PersonaFactory(seed=effective_seed).cohort(4)
     p = people[0]
     d = _next_workday(p)
-    out_dir.mkdir(parents=True, exist_ok=True)
+    effective_out_dir.mkdir(parents=True, exist_ok=True)
+    cfg = SimulationConfig(
+        desktop=(s.general.desktop_width, s.general.desktop_height),
+        include_distractions=s.general.include_distractions,
+    )
 
     console.print(_persona_table(people))
     with Progress(SpinnerColumn(), TextColumn("{task.description}"), console=console) as prog:
         t1 = prog.add_task("Simulating candidate …", total=None)
-        cand = SimulationRunner(p, seed=seed + 11).run(day=d, duration_s=hours * 3600)
+        cand = SimulationRunner(p, seed=effective_seed + 11, config=cfg).run(
+            day=d, duration_s=effective_hours * 3600
+        )
         prog.update(t1, description="Simulating reference …")
-        ref = SimulationRunner(p, seed=seed + 97).run(day=d, duration_s=hours * 3600)
+        ref = SimulationRunner(p, seed=effective_seed + 97, config=cfg).run(
+            day=d, duration_s=effective_hours * 3600
+        )
         prog.update(t1, description="Scoring …")
-        report = score_plans(cand, ref, baseline_source=f"synthetic-reference(seed={seed + 97})")
+        report = score_plans(
+            cand, ref, baseline_source=f"synthetic-reference(seed={effective_seed + 97})"
+        )
 
-    save_plan(cand, out_dir / "candidate.json")
-    save_plan(ref, out_dir / "reference.json")
-    (out_dir / "report.json").write_text(report.model_dump_json(indent=2), encoding="utf-8")
+    save_plan(cand, effective_out_dir / "candidate.json")
+    save_plan(ref, effective_out_dir / "reference.json")
+    (effective_out_dir / "report.json").write_text(report.model_dump_json(indent=2), encoding="utf-8")
 
     console.print(
         f"[bold]{p.display_name}[/bold] · {len(cand.inputs):,} inputs · "
@@ -1421,22 +1553,190 @@ def demo(
             border_style=colour,
         )
     )
-    console.print(f"artefacts in [bold]{out_dir}/[/bold]")
+    console.print(f"artefacts in [bold]{effective_out_dir}/[/bold]")
 
 
 @app.command()
 def serve(
-    host: str = typer.Option("127.0.0.1", "--host"),
-    port: int = typer.Option(8000, "--port"),
+    host: str | None = typer.Option(None, "--host"),
+    port: int | None = typer.Option(None, "--port"),
     reload: bool = typer.Option(False, "--reload"),
 ) -> None:
     """Start the dashboard / API server."""
+    s = _load_cli_settings().settings
+    effective_host = host if host is not None else s.server.host
+    effective_port = port if port is not None else s.server.port
     try:
         import uvicorn
     except ImportError as exc:
         console.print("[red]Install the UI extras: pip install 'mimichost[ui]'[/red]")
         raise typer.Exit(1) from exc
-    uvicorn.run("mimichost.server.app:app", host=host, port=port, reload=reload)
+    uvicorn.run(
+        "mimichost.server.app:app",
+        host=effective_host,
+        port=effective_port,
+        reload=reload,
+    )
+
+
+# --------------------------------------------------------------------------- #
+# settings subcommands
+# --------------------------------------------------------------------------- #
+
+
+@settings_app.command("show")
+def settings_show(
+    as_json: bool = typer.Option(False, "--json", help="Emit JSON instead of a table."),
+    sources: bool = typer.Option(False, "--sources", help="Show provenance layer column."),
+) -> None:
+    """Display effective settings merged across defaults, user, and project layers."""
+    resolved = _load_cli_settings()
+    if as_json:
+        payload: dict[str, object] = {"settings": resolved.settings.model_dump(mode="json")}
+        if sources:
+            payload["sources"] = resolved.sources
+            payload["paths"] = {
+                "user": resolved.user_path,
+                "user_exists": resolved.user_exists,
+                "project": resolved.project_path,
+                "project_exists": resolved.project_exists,
+            }
+        console.print_json(json.dumps(payload))
+        return
+
+    table = Table(title="MimicHost settings", show_header=True)
+    table.add_column("Key")
+    table.add_column("Value")
+    if sources:
+        table.add_column("Source")
+
+    data = resolved.settings.model_dump(mode="json")
+    for section, sub in sorted(data.items()):
+        if not isinstance(sub, dict):
+            continue
+        for field_name, val in sorted(sub.items()):
+            dotted = f"{section}.{field_name}"
+            row = [dotted, "null" if val is None else str(val)]
+            if sources:
+                row.append(resolved.sources.get(dotted, "default"))
+            table.add_row(*row)
+    console.print(table)
+    if sources:
+        user_state = "exists" if resolved.user_exists else "absent"
+        proj_label = resolved.project_path or "none discovered"
+        proj_state = "exists" if resolved.project_exists else "absent"
+        console.print(f"user: [bold]{resolved.user_path}[/bold] ({user_state})", soft_wrap=True)
+        console.print(f"project: [bold]{proj_label}[/bold] ({proj_state})", soft_wrap=True)
+
+
+@settings_app.command("path")
+def settings_path() -> None:
+    """Print resolved user and project settings file paths."""
+    resolved = _load_cli_settings()
+    console.print(
+        f"user: {resolved.user_path} ({'exists' if resolved.user_exists else 'absent'})",
+        soft_wrap=True,
+    )
+    if resolved.project_path is not None:
+        console.print(
+            f"project: {resolved.project_path} ({'exists' if resolved.project_exists else 'absent'})",
+            soft_wrap=True,
+        )
+    else:
+        console.print("project: (none discovered)")
+
+
+@settings_app.command("get")
+def settings_get(
+    key: str = typer.Argument(..., help="Dotted setting key (e.g. general.default_hours)."),
+) -> None:
+    """Print the effective value of one setting key."""
+    resolved = _load_cli_settings()
+    try:
+        value = get_setting_value(resolved.settings, key)
+    except SettingsError as exc:
+        console.print(Panel(str(exc), title="Settings error", border_style="red"))
+        raise typer.Exit(code=2) from exc
+    console.print("null" if value is None else (json.dumps(value) if isinstance(value, bool) else str(value)))
+
+
+@settings_app.command("set")
+def settings_set(
+    key: str = typer.Argument(..., help="Dotted setting key (e.g. mining.redact_text)."),
+    value: str = typer.Argument(..., help="New value."),
+    scope: str = typer.Option("user", "--scope", help="Target layer: user | project."),
+) -> None:
+    """Validate and persist a setting override into the user or project layer."""
+    target_scope = _resolve_scope(scope)
+    try:
+        parsed = parse_setting_value(key, value)
+        target = set_setting_value(key, parsed, scope=target_scope)
+    except SettingsError as exc:
+        console.print(Panel(str(exc), title="Settings error", border_style="red"))
+        raise typer.Exit(code=2) from exc
+    console.print(
+        f"Set [bold]{key}[/bold] = {parsed!r} in [bold]{target}[/bold] ({target_scope})",
+        soft_wrap=True,
+    )
+
+
+@settings_app.command("unset")
+def settings_unset(
+    key: str = typer.Argument(..., help="Dotted setting key to remove."),
+    scope: str = typer.Option("user", "--scope", help="Target layer: user | project."),
+) -> None:
+    """Remove an override from the user or project settings file."""
+    target_scope = _resolve_scope(scope)
+    try:
+        target, removed = unset_setting_value(key, scope=target_scope)
+    except SettingsError as exc:
+        console.print(Panel(str(exc), title="Settings error", border_style="red"))
+        raise typer.Exit(code=2) from exc
+    if removed:
+        console.print(f"Removed [bold]{key}[/bold] from [bold]{target}[/bold]", soft_wrap=True)
+    else:
+        console.print(f"[dim]{key} was not set in {target}[/dim]", soft_wrap=True)
+
+
+@settings_app.command("reset")
+def settings_reset(
+    scope: str = typer.Option("user", "--scope", help="Target layer: user | project."),
+    yes: bool = typer.Option(False, "--yes", "-y", help="Skip confirmation prompt."),
+) -> None:
+    """Remove the config file for a layer so built-in defaults apply."""
+    target_scope = _resolve_scope(scope)
+    if not yes:
+        typer.confirm(f"Reset {target_scope} settings to built-in defaults?", abort=True)
+    try:
+        target, removed = reset_settings(scope=target_scope)
+    except SettingsError as exc:
+        console.print(Panel(str(exc), title="Settings error", border_style="red"))
+        raise typer.Exit(code=2) from exc
+    if removed:
+        console.print(f"Reset {target_scope} settings (removed [bold]{target}[/bold])", soft_wrap=True)
+    else:
+        console.print(f"[dim]No {target_scope} settings file at {target}[/dim]", soft_wrap=True)
+
+
+@settings_app.command("validate")
+def settings_validate(
+    path: Path | None = typer.Option(None, "--path", exists=True, help="Explicit TOML file to validate."),
+) -> None:
+    """Validate one TOML file, or all active settings layers."""
+    try:
+        if path is not None:
+            validate_settings_file(path)
+            console.print(f"[green]Valid[/green]: {path}", soft_wrap=True)
+            return
+        resolved = _load_cli_settings()
+    except SettingsError as exc:
+        console.print(Panel(str(exc), title="Settings validation failed", border_style="red"))
+        raise typer.Exit(code=2) from exc
+    console.print("[green]Valid[/green]: effective settings loaded cleanly.")
+    if resolved.user_exists:
+        console.print(f"  • user: {resolved.user_path}", soft_wrap=True)
+    if resolved.project_exists and resolved.project_path is not None:
+        console.print(f"  • project: {resolved.project_path}", soft_wrap=True)
 
 
 if __name__ == "__main__":

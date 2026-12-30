@@ -30,6 +30,14 @@ from mimichost.models import (
 )
 from mimichost.persona.calibrate import fit_persona, fit_persona_from_paths
 from mimichost.persona.profile import PersonaProfile, load_profile, save_profile
+from mimichost.settings import (
+    MimicHostSettings,
+    ResolvedSettings,
+    SettingsError,
+    SettingsSecurityError,
+    load_settings,
+    save_settings,
+)
 
 __all__ = [
     "ActionKind",
@@ -40,12 +48,16 @@ __all__ = [
     "Comparison",
     "InputEvent",
     "InputKind",
+    "MimicHostSettings",
     "Persona",
     "PersonaProfile",
+    "ResolvedSettings",
     "Role",
     "RunPlan",
     "ScoreReport",
     "Seeded",
+    "SettingsError",
+    "SettingsSecurityError",
     "TaskNode",
     "TelemetryEvent",
     "TimelineEvent",
@@ -54,5 +66,7 @@ __all__ = [
     "fit_persona",
     "fit_persona_from_paths",
     "load_profile",
+    "load_settings",
     "save_profile",
+    "save_settings",
 ]

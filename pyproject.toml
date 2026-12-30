@@ -26,6 +26,7 @@ dependencies = [
   "pydantic>=2.6",
   "typer>=0.12",
   "rich>=13.7",
+  "tomli>=2.0; python_version < '3.11'",
 ]
 
 [project.optional-dependencies]

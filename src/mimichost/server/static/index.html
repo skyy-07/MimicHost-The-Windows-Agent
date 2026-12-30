@@ -100,6 +100,69 @@
     <h2>Timeline</h2>
     <ol id="timeline" class="timeline"></ol>
   </section>
+
+  <section class="panel settings-panel">
+    <div class="panel-head">
+      <h2>Settings</h2>
+      <span class="muted" id="settings-status">defaults</span>
+    </div>
+    <div class="settings-grid">
+      <label class="field">
+        <span>Scope</span>
+        <select id="settings-scope">
+          <option value="user" selected>user (~/.config/mimichost/config.toml)</option>
+          <option value="project">project (.mimichost.toml)</option>
+        </select>
+      </label>
+      <label class="field">
+        <span>Default seed <em class="src-badge" id="src-default_seed">default</em></span>
+        <input id="set-default_seed" type="number" min="0" step="1" />
+      </label>
+      <label class="field">
+        <span>Default hours <em class="src-badge" id="src-default_hours">default</em></span>
+        <input id="set-default_hours" type="number" min="0.25" max="10" step="0.25" />
+      </label>
+      <label class="field">
+        <span>Baseline seed <em class="src-badge" id="src-baseline_seed">default</em></span>
+        <input id="set-baseline_seed" type="number" min="0" step="1" />
+      </label>
+      <label class="field">
+        <span>Desktop width <em class="src-badge" id="src-desktop_width">default</em></span>
+        <input id="set-desktop_width" type="number" min="320" max="16384" step="1" />
+      </label>
+      <label class="field">
+        <span>Desktop height <em class="src-badge" id="src-desktop_height">default</em></span>
+        <input id="set-desktop_height" type="number" min="240" max="16384" step="1" />
+      </label>
+      <label class="field">
+        <span>Min mining support <em class="src-badge" id="src-min_workflow_support">default</em></span>
+        <input id="set-min_workflow_support" type="number" min="1" step="1" />
+      </label>
+      <div class="settings-checks">
+        <label class="check">
+          <input id="set-include_distractions" type="checkbox" />
+          <span>Distractions <em class="src-badge" id="src-include_distractions">default</em></span>
+        </label>
+        <label class="check">
+          <input id="set-redact_text" type="checkbox" />
+          <span>Redact mined text <em class="src-badge" id="src-redact_text">default</em></span>
+        </label>
+        <label class="check">
+          <input id="set-pace" type="checkbox" />
+          <span>Office pacing <em class="src-badge" id="src-pace">default</em></span>
+        </label>
+        <label class="check">
+          <input id="set-local_ocr" type="checkbox" />
+          <span>Office local OCR <em class="src-badge" id="src-local_ocr">default</em></span>
+        </label>
+      </div>
+    </div>
+    <div class="settings-actions">
+      <button id="settings-save" class="primary">Save preferences</button>
+      <button id="settings-reset" class="secondary">Reset layer</button>
+    </div>
+    <p class="hint">Non-sensitive defaults only. Secrets, tokens, <code>--arm</code>, live mode, allow-lists, and consent/approval flags are excluded.</p>
+  </section>
 </main>
 
 <footer>
