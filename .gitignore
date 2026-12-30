@@ -24,6 +24,9 @@ runs/
 agent/**/bin/
 agent/**/obj/
 agent/**/*.user
+TestResults/
+agent/**/TestResults/
+*.trx
 
 # Editors / OS
 .vscode/

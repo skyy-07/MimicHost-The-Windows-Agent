@@ -16,4 +16,8 @@
     <Platforms>AnyCPU;x64</Platforms>
   </PropertyGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="MimicHost.Agent.Tests" />
+  </ItemGroup>
+
 </Project>
