@@ -45,6 +45,8 @@ from mimichost.models import ActionKind, ActionSpec, AppKind, TaskNode, Workflow
 
 __all__ = [
     "MiningConfig",
+    "TaskSequence",
+    "extract_task_sequences",
     "mine_session",
     "mine_traces",
 ]
@@ -221,6 +223,16 @@ class _TaskInstance:
     @property
     def entry_key(self) -> str:
         return self.nodes[0].node_key if self.nodes else ""
+
+
+@dataclass(frozen=True, slots=True)
+class TaskSequence:
+    """Public, evaluation-friendly view of one extracted task instance."""
+
+    session_id: str
+    node_keys: tuple[str, ...]
+    #: Observed pointer anchors ``(app, target_key)`` for UI-map coverage checks.
+    target_keys: tuple[tuple[AppKind, str], ...] = ()
 
 
 def _target_key_for(
@@ -820,6 +832,55 @@ def _build_workflow_artifact(
             "grounding_ratio": round(grounding_ratio, 4),
         },
     )
+
+
+def extract_task_sequences(
+    traces: Iterable[SessionTrace],
+    config: MiningConfig | None = None,
+) -> list[TaskSequence]:
+    """Extract deterministic task node sequences without clustering/filtering.
+
+    This is the same segmentation used internally by :func:`mine_traces`, exposed
+    so self-learning evaluation can hold out whole sessions and measure which
+    observed sequences a candidate bundle explains.
+    """
+    cfg = config or MiningConfig()
+    ordered_traces = sorted(traces, key=lambda t: t.session_id)
+    if not ordered_traces:
+        raise ValueError("no session traces supplied")
+    if cfg.require_authorised:
+        unauthorised = [t.session_id for t in ordered_traces if not t.authorised]
+        if unauthorised:
+            raise PermissionError(
+                "refusing to mine unauthorised session trace(s): " + ", ".join(unauthorised)
+            )
+
+    sequences: list[TaskSequence] = []
+    for trace in ordered_traces:
+        events = _normalise_events(trace, cfg)
+        chunks = _split_idle_chunks(events, cfg)
+        for chunk in chunks:
+            draft_nodes = _build_draft_nodes(trace.session_id, chunk, cfg, {})
+            for seg in _split_repeated_sequences(draft_nodes, cfg):
+                if len(seg) < cfg.min_sequence_length:
+                    continue
+                target_keys: list[tuple[AppKind, str]] = []
+                seen_targets: set[tuple[AppKind, str]] = set()
+                for node in seg:
+                    if node.app is None or node.anchor == "step":
+                        continue
+                    pair = (node.app, node.anchor)
+                    if pair not in seen_targets:
+                        seen_targets.add(pair)
+                        target_keys.append(pair)
+                sequences.append(
+                    TaskSequence(
+                        session_id=trace.session_id,
+                        node_keys=tuple(node.node_key for node in seg),
+                        target_keys=tuple(target_keys),
+                    )
+                )
+    return sequences
 
 
 def mine_traces(

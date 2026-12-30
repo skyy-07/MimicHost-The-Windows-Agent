@@ -35,6 +35,7 @@ __all__ = [
     "infer_app_kind",
     "load_session_trace",
     "load_session_traces",
+    "redact_session_trace",
     "save_session_trace",
     "slugify_identifier",
     "trace_event_from_grounded_target",
@@ -245,6 +246,71 @@ class SessionTrace(BaseModel):
         if not self.events:
             return 0.0
         return max(e.t_ms + e.duration_ms for e in self.events)
+
+
+def redact_session_trace(
+    trace: SessionTrace,
+    *,
+    typing_coalesce_gap_ms: float = 1_500.0,
+) -> SessionTrace:
+    """Return a copy of ``trace`` with typed content replaced by a placeholder.
+
+    Literal :class:`TraceEventKind.TYPE_TEXT` text is replaced with
+    ``"{input_text}"``. Runs of consecutive printable single-character
+    ``PRESS_KEY`` events are coalesced into one redacted ``TYPE_TEXT`` event so
+    that raw keystrokes cannot be reconstructed from a stored learning trace.
+    Non-character keys (for example ``enter``) and hotkeys are preserved.
+
+    The returned trace is deterministic and safe to persist inside a learning
+    workspace when raw typed content must not be retained.
+    """
+    placeholder = "{input_text}"
+    events = list(trace.events)
+    out: list[SessionTraceEvent] = []
+    idx = 0
+    while idx < len(events):
+        ev = events[idx]
+        if ev.kind is TraceEventKind.PRESS_KEY and _is_printable_char_key(ev):
+            run = [ev]
+            prev_end = ev.t_ms + ev.duration_ms
+            j = idx + 1
+            while j < len(events):
+                nxt = events[j]
+                if not (nxt.kind is TraceEventKind.PRESS_KEY and _is_printable_char_key(nxt)):
+                    break
+                if nxt.app != ev.app or nxt.window_title != ev.window_title:
+                    break
+                gap = nxt.t_ms - prev_end
+                if gap < 0.0 or gap > typing_coalesce_gap_ms:
+                    break
+                run.append(nxt)
+                prev_end = max(prev_end, nxt.t_ms + nxt.duration_ms)
+                j += 1
+            first = run[0]
+            last = run[-1]
+            out.append(
+                SessionTraceEvent(
+                    t_ms=first.t_ms,
+                    kind=TraceEventKind.TYPE_TEXT,
+                    duration_ms=max(0.0, (last.t_ms + last.duration_ms) - first.t_ms),
+                    app=first.app,
+                    executable=first.executable,
+                    window_title=first.window_title,
+                    text=placeholder,
+                    metadata={"redacted": True},
+                )
+            )
+            idx = j
+            continue
+        if ev.text:
+            ev = ev.model_copy(update={"text": placeholder})
+        out.append(ev)
+        idx += 1
+    return trace.model_copy(update={"events": tuple(out)})
+
+
+def _is_printable_char_key(ev: SessionTraceEvent) -> bool:
+    return bool(ev.key and len(ev.key) == 1 and ev.key.isprintable())
 
 
 def trace_event_from_grounded_target(

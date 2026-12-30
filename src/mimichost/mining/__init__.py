@@ -22,7 +22,13 @@ from mimichost.mining.artifacts import (
     validate_ui_map,
     validate_workflow_artifact,
 )
-from mimichost.mining.miner import MiningConfig, mine_session, mine_traces
+from mimichost.mining.miner import (
+    MiningConfig,
+    TaskSequence,
+    extract_task_sequences,
+    mine_session,
+    mine_traces,
+)
 from mimichost.mining.trace import (
     APP_KEYWORDS,
     SessionTrace,
@@ -32,6 +38,7 @@ from mimichost.mining.trace import (
     infer_app_kind,
     load_session_trace,
     load_session_traces,
+    redact_session_trace,
     save_session_trace,
     slugify_identifier,
     trace_event_from_grounded_target,
@@ -53,7 +60,9 @@ __all__ = [
     "SessionTrace",
     "SessionTraceEvent",
     "TargetIdentity",
+    "TaskSequence",
     "TraceEventKind",
+    "extract_task_sequences",
     "infer_app_kind",
     "load_approved_templates",
     "load_mined_bundle",
@@ -63,6 +72,7 @@ __all__ = [
     "load_workflow_artifact",
     "mine_session",
     "mine_traces",
+    "redact_session_trace",
     "save_mined_artifacts",
     "save_session_trace",
     "slugify_identifier",

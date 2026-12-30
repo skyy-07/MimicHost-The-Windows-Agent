@@ -148,6 +148,7 @@ GET  /api/runs
 | `mimichost simulate` | Simulate a session (from `--persona` or `--profile`); optionally replay at `--speed`. |
 | `mimichost run-job` | Execute a closed-loop office workflow over CSV/Excel/ticket/email jobs (dry-run by default, `--live --arm` on Windows). |
 | `mimichost mine` | Mine workflow DAG templates and UI target maps from authorised session traces into reviewable JSON (`draft` by default). |
+| `mimichost learn` | Run a validation-gated self-learning cycle over accumulated authorised traces, staging only improved draft models. |
 | `mimichost review-mined` | Inspect, approve, or reject mined workflow and UI target map artifacts. |
 | `mimichost run-mined` | Simulate (and optionally replay) explicitly approved mined workflows and UI target maps. |
 | `mimichost score` | Compare a plan against a reference plan or synthetic baseline. |
@@ -195,6 +196,30 @@ rejected, or structurally invalid templates. Live replay still requires
 JSONL command log by passing `session_trace=<path>` (and optionally wiring
 `GroundingResolver(on_resolved=recording.record_perception)`).
 
+### Self-learning loop
+
+`mimichost learn` adds a champion/challenger online learning cycle on top of the
+deterministic miner. It ingests authorised traces into a workspace library,
+holds out whole sessions, searches a small mining-config grid, scores each
+challenger on held-out sequence/target coverage, and promotes it only if it
+beats the current model without regressing coverage:
+
+```bash
+mimichost learn --workspace runs/learning \
+    --trace traces/a.json --trace traces/b.json \
+    --trace traces/c.json --trace traces/d.json
+
+# Always staged as a draft — review before execution
+mimichost review-mined --path runs/learning/current --approve --reviewer alice
+mimichost run-mined --artifacts runs/learning/current --hours 0.5 --out runs/learned_plan.json
+```
+
+Stored learning traces are redacted by default (`type_text` and character
+keystroke runs become `{input_text}`). Promotion never inherits approval,
+archives the previous current bundle first, and leaves execution behind the
+existing approval gate. See [docs/SELF_LEARNING.md](docs/SELF_LEARNING.md) for
+the algorithm, metrics, workspace layout, and privacy notes.
+
 > [!WARNING]
 > `RecordingBackend` session traces contain raw typed text, window titles, and
 > UIA/OCR labels by default (unless `--redact-text` is used when mining, which
@@ -235,6 +260,7 @@ but individually detectable, `≥ 55` suspicious, below that detectable.
 | [PERCEPTION.md](docs/PERCEPTION.md) | UIA/OCR/vision grounding, screen-state verification, optional dependencies, privacy. |
 | [OFFICE_RUNNER.md](docs/OFFICE_RUNNER.md) | Structured job inputs, closed-loop office workflows, retries/popups/pacing, reports. |
 | [WORKFLOWS.md](docs/WORKFLOWS.md) | Workflow DAG authoring, action kinds, UI regions, content placeholders. |
+| [SELF_LEARNING.md](docs/SELF_LEARNING.md) | Validation-gated self-learning loop: algorithm, metrics, workspace, safety/privacy. |
 | [RESPONSIBLE_USE.md](docs/RESPONSIBLE_USE.md) | Authorised use, prohibited use, safety controls, data handling. |
 | [agent/MimicHost.Agent/README.md](agent/MimicHost.Agent/README.md) | Build and run the .NET 8 Windows agent. |
 
@@ -245,6 +271,7 @@ src/mimichost/
   models.py            pydantic models: Persona, RunPlan, InputEvent, ScoreReport
   persona/             circadian intensity, fatigue, persona/cohort generation
   mining/              authorised session traces, deterministic DAG/UI miner, approval gate
+  learning/            validation-gated self-learning loop (champion/challenger miner tuning)
   planner/             UI region map, workflow DAGs, softmax task policy, approved mined loader
   kinematics/          minimum-jerk, WindMouse, tremor, Fitts pointer, QWERTY typing
   runner.py            single-clock integration of every subsystem

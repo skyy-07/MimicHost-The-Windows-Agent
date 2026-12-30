@@ -153,6 +153,19 @@ retention, and privacy rules as screenshots: keep them inside the
 range/engagement boundary, never commit real session captures to shared or
 public repositories, and delete them when no longer needed.
 
+`mimichost learn` persists traces in `<workspace>/traces/` for multi-cycle
+learning. By default it redacts typed text and coalesced character keystrokes to
+`{input_text}` before storage, but window titles, UIA/OCR labels, app names, and
+timings remain. Treat the entire learning workspace (including `state.json`,
+`candidates/`, `current/`, and `archive/`) as sensitive and keep it inside the
+range boundary. Use `--no-redact-text` only when retaining raw typed content is
+explicitly authorised and covered by the engagement's retention policy.
+
+Self-learning promotions only ever write draft artifacts. They never inherit
+approval, never execute input, and still require explicit review via
+`mimichost review-mined --approve` before `run-mined` can load them. See
+[SELF_LEARNING.md](SELF_LEARNING.md) for the algorithm and safeguards.
+
 ## Detection and disclosure
 
 If you are evaluating a defence product, tell the vendor or the defending team

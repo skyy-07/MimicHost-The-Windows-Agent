@@ -20,6 +20,7 @@ from mimichost.actuation import (
     SafetyPolicy,
     replay_plan,
 )
+from mimichost.learning import LearningConfig, SelfLearningLoop
 from mimichost.mining import (
     ApprovalRequiredError,
     ApprovalStatus,
@@ -790,6 +791,111 @@ def mine(
     manifest = save_mined_artifacts(bundle, out_dir)
     _print_mined_summary(bundle, out_dir)
     console.print(f"Artifacts written to [bold]{manifest}[/bold] (status: [yellow]draft[/yellow]).")
+
+
+@app.command()
+def learn(
+    traces: list[Path] = typer.Option(
+        ..., "--trace", exists=True, help="Authorised session trace JSON/JSONL (repeatable)."
+    ),
+    workspace: Path = typer.Option(
+        Path("runs/learning"),
+        "--workspace",
+        "-w",
+        help="Self-learning workspace directory (trace library, state, current draft).",
+    ),
+    baseline: Path | None = typer.Option(
+        None,
+        "--baseline",
+        exists=True,
+        help="Optional mined bundle used to seed an empty workspace as the initial champion.",
+    ),
+    validation_fraction: float = typer.Option(
+        0.25, "--validation-fraction", min=0.1, max=0.5,
+        help="Fraction of sessions held out for validation.",
+    ),
+    min_improvement: float = typer.Option(
+        0.01, "--min-improvement", min=0.0, max=1.0,
+        help="Minimum held-out score gain required to replace the current model.",
+    ),
+    min_validation_score: float = typer.Option(
+        0.35, "--min-validation-score", min=0.0, max=1.0,
+        help="Minimum absolute held-out score required to stage a candidate.",
+    ),
+    max_candidates: int = typer.Option(
+        24, "--max-candidates", min=1, max=128,
+        help="Maximum mining configurations evaluated per cycle.",
+    ),
+    redact_text: bool = typer.Option(
+        True,
+        "--redact-text/--no-redact-text",
+        help="Redact typed content and character keystrokes before storing learning traces.",
+    ),
+) -> None:
+    """Run one validation-gated self-learning cycle over authorised session traces.
+
+    New traces are added to the workspace library, a challenger is mined on the
+    training split, and it replaces the current model only if it improves
+    held-out coverage. Promoted models are always staged as drafts and still
+    require ``review-mined --approve`` before they can be executed.
+    """
+    config = LearningConfig(
+        validation_fraction=validation_fraction,
+        min_improvement=min_improvement,
+        min_validation_score=min_validation_score,
+        max_candidates=max_candidates,
+        redact_text=redact_text,
+    )
+    try:
+        loaded = load_session_traces(traces)
+        loop = SelfLearningLoop(
+            workspace,
+            config=config,
+            baseline_bundle=baseline,
+        )
+        record = loop.run_cycle(loaded)
+    except (ValueError, PermissionError, ArtifactValidationError) as exc:
+        console.print(Panel(str(exc), title="Learning refused", border_style="red"))
+        raise typer.Exit(code=2) from exc
+
+    table = Table(title=f"Self-learning cycle {record.cycle}", show_header=True)
+    table.add_column("metric")
+    table.add_column("value", justify="right")
+    table.add_row("outcome", record.outcome)
+    table.add_row("trace library", str(record.total_traces))
+    table.add_row("new traces", str(len(record.new_trace_ids)))
+    table.add_row("train sessions", str(len(record.train_sessions)))
+    table.add_row("validation sessions", str(len(record.validation_sessions)))
+    table.add_row("configurations evaluated", str(record.evaluated_candidates))
+    if record.candidate_evaluation is not None:
+        ev = record.candidate_evaluation
+        table.add_row("candidate score", f"{ev.score:.3f}")
+        table.add_row("  sequence coverage", f"{ev.sequence_coverage:.3f}")
+        table.add_row("  target coverage", f"{ev.target_coverage:.3f}")
+    if record.champion_evaluation is not None:
+        table.add_row("champion score", f"{record.champion_evaluation.score:.3f}")
+    if record.candidate_digest:
+        table.add_row("candidate digest", record.candidate_digest)
+    if record.current_path:
+        table.add_row("current model", str(workspace / record.current_path))
+    if record.candidate_path:
+        table.add_row("candidate saved", str(workspace / record.candidate_path))
+    if record.archived_previous:
+        table.add_row("previous archived", str(workspace / record.archived_previous))
+    console.print(table)
+
+    if record.notes:
+        console.print(f"[dim]{record.notes}[/dim]")
+    if record.approval_required:
+        console.print(
+            "Next step: [bold]mimichost review-mined --path "
+            f"{workspace / 'current'} --approve --reviewer <name>[/bold]",
+            soft_wrap=True,
+        )
+        console.print(
+            "The learned model is a draft; it cannot execute until explicitly approved.",
+            soft_wrap=True,
+        )
 
 
 @app.command("review-mined")
