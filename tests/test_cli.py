@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -152,4 +153,5 @@ def test_learn_requires_trace_or_watch() -> None:
     runner = CliRunner()
     result = runner.invoke(app, ["learn"])
     assert result.exit_code != 0
-    assert "specify at least one --trace or a --watch directory" in result.output
+    plain = re.sub(r"\x1b\[[0-9;]*m", "", result.output)
+    assert "specify at least one --trace or a --watch directory" in plain
