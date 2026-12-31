@@ -25,6 +25,11 @@ public sealed class AgentServer : IDisposable
     private const int SmCxVirtualScreen = 78;
     private const int SmCyVirtualScreen = 79;
 
+    internal const int MaxRequestLineLength = 65_536;
+    internal const int MaxFailedAuthAttempts = 5;
+    internal const int AuthFailureBaseDelayMs = 200;
+    internal const int MaxAuthFailureDelayMs = 5_000;
+
     private readonly TcpListener _listener;
     private readonly AgentPolicy _policy;
     private readonly IInputBackend _input;
@@ -38,6 +43,7 @@ public sealed class AgentServer : IDisposable
     private ClientSession? _activeSession;
     private Task? _activeTask;
     private long _activeGeneration;
+    private int _globalFailedAuthAttempts;
     private volatile bool _abort;
 
     public AgentServer(string bind, int port, AgentPolicy policy, IInputBackend input, Version version)
@@ -203,11 +209,23 @@ public sealed class AgentServer : IDisposable
             using var stream = client.GetStream();
             using var reader = new StreamReader(stream, new UTF8Encoding(false));
             using var writer = new StreamWriter(stream, new UTF8Encoding(false)) { AutoFlush = true };
+            var lineReader = new BoundedLineReader(reader, MaxRequestLineLength);
             bool authenticated = string.IsNullOrEmpty(_policy.Token);
+            int failedAuthAttempts = 0;
 
             while (!_abort && IsCurrentClient(generation) && !clientToken.IsCancellationRequested)
             {
-                string? line = await reader.ReadLineAsync(clientToken);
+                var readResult = await lineReader.ReadLineAsync(clientToken);
+                if (readResult.TooLong)
+                {
+                    if (IsCurrentClient(generation) && !clientToken.IsCancellationRequested)
+                    {
+                        writer.WriteLine(Json.Serialize(AgentReply.Failure(
+                            0, $"request line exceeds maximum length of {MaxRequestLineLength} characters")));
+                    }
+                    break;
+                }
+                string? line = readResult.Line;
                 if (line is null) break;
                 if (line.Length == 0) continue;
 
@@ -229,6 +247,7 @@ public sealed class AgentServer : IDisposable
                 }
 
                 AgentReply? reply = null;
+                bool disconnectAfterReply = false;
                 try
                 {
                     if (request.Op == "hello")
@@ -236,10 +255,21 @@ public sealed class AgentServer : IDisposable
                         string? tokenError = _policy.ValidateToken(ArgString(request, "token"));
                         if (tokenError is not null)
                         {
+                            failedAuthAttempts++;
+                            int globalFailures = Interlocked.Increment(ref _globalFailedAuthAttempts);
+                            int exponent = Math.Clamp(Math.Max(failedAuthAttempts, globalFailures) - 1, 0, 10);
+                            long delayMs = Math.Min(MaxAuthFailureDelayMs, AuthFailureBaseDelayMs * (1L << exponent));
+                            await Task.Delay(TimeSpan.FromMilliseconds(delayMs), _timeProvider, clientToken);
                             reply = AgentReply.Failure(request.Id, tokenError);
+                            if (failedAuthAttempts >= MaxFailedAuthAttempts)
+                            {
+                                disconnectAfterReply = true;
+                            }
                         }
                         else
                         {
+                            failedAuthAttempts = 0;
+                            Interlocked.Exchange(ref _globalFailedAuthAttempts, 0);
                             authenticated = true;
                             reply = AgentReply.Success(request.Id, Info());
                         }
@@ -279,6 +309,11 @@ public sealed class AgentServer : IDisposable
 
                 if (reply is null || !IsCurrentClient(generation) || clientToken.IsCancellationRequested) break;
                 writer.WriteLine(Json.Serialize(reply));
+
+                if (disconnectAfterReply)
+                {
+                    break;
+                }
 
                 if ((reply.Ok && request.Op == "abort") ||
                     (!reply.Ok && (reply.Error?.Contains("stopping") ?? false)))
@@ -432,7 +467,8 @@ public sealed class AgentServer : IDisposable
                     maxDepth: ArgNullableInt(request, "max_depth") ?? 6,
                     maxResults: ArgNullableInt(request, "max_results") ?? 20,
                     maxNodes: ArgNullableInt(request, "max_nodes") ?? UiAutomationManager.DefaultFindMaxNodes,
-                    timeoutMs: ArgNullableInt(request, "timeout_ms") ?? UiAutomationManager.DefaultFindTimeoutMs);
+                    timeoutMs: ArgNullableInt(request, "timeout_ms") ?? UiAutomationManager.DefaultFindTimeoutMs,
+                    exactName: ArgBool(request, "exact_name"));
                 return AgentReply.Success(request.Id, new() { ["elements"] = elements });
             }
 
@@ -442,7 +478,8 @@ public sealed class AgentServer : IDisposable
                     name: ArgString(request, "name"),
                     automationId: ArgString(request, "automation_id"),
                     controlType: ArgString(request, "control_type"),
-                    hwnd: ArgNullableLong(request, "hwnd"));
+                    hwnd: ArgNullableLong(request, "hwnd"),
+                    exactName: ArgBool(request, "exact_name"));
                 if (result is null)
                 {
                     return AgentReply.Failure(request.Id, "no matching enabled UI element found");
@@ -465,7 +502,8 @@ public sealed class AgentServer : IDisposable
                     name: ArgString(request, "name"),
                     automationId: ArgString(request, "automation_id"),
                     controlType: ArgString(request, "control_type"),
-                    hwnd: ArgNullableLong(request, "hwnd"));
+                    hwnd: ArgNullableLong(request, "hwnd"),
+                    exactName: ArgBool(request, "exact_name"));
                 if (element is null)
                 {
                     return AgentReply.Failure(request.Id, "no matching enabled UI element found");
@@ -585,18 +623,50 @@ public sealed class AgentServer : IDisposable
         ["uptime_s"] = (_timeProvider.GetUtcNow().UtcDateTime - _started).TotalSeconds,
     };
 
-    private static (int X, int Y) NormalisedPoint(Dictionary<string, JsonElement> args)
+    internal static (int X, int Y) ScaleNormalisedPoint(
+        double nx,
+        double ny,
+        int left,
+        int top,
+        int width,
+        int height)
     {
-        double nx = args.TryGetValue("x", out var xv) ? xv.GetDouble() : 0.5;
-        double ny = args.TryGetValue("y", out var yv) ? yv.GetDouble() : 0.5;
+        if (!double.IsFinite(nx) || !double.IsFinite(ny))
+        {
+            throw new ArgumentException("coordinates must be finite numbers");
+        }
         nx = Math.Clamp(nx, 0.0, 1.0);
         ny = Math.Clamp(ny, 0.0, 1.0);
 
+        int safeWidth = Math.Max(1, width);
+        int safeHeight = Math.Max(1, height);
+        return (left + (int)(nx * (safeWidth - 1)), top + (int)(ny * (safeHeight - 1)));
+    }
+
+    private static (int X, int Y) NormalisedPoint(Dictionary<string, JsonElement> args)
+    {
+        double nx = 0.5;
+        if (args.TryGetValue("x", out var xv))
+        {
+            if (xv.ValueKind != JsonValueKind.Number || !xv.TryGetDouble(out nx) || !double.IsFinite(nx))
+            {
+                throw new ArgumentException("coordinates must be finite numbers");
+            }
+        }
+        double ny = 0.5;
+        if (args.TryGetValue("y", out var yv))
+        {
+            if (yv.ValueKind != JsonValueKind.Number || !yv.TryGetDouble(out ny) || !double.IsFinite(ny))
+            {
+                throw new ArgumentException("coordinates must be finite numbers");
+            }
+        }
+
         int left = GetSystemMetrics(SmXVirtualScreen);
         int top = GetSystemMetrics(SmYVirtualScreen);
-        int width = Math.Max(1, GetSystemMetrics(SmCxVirtualScreen));
-        int height = Math.Max(1, GetSystemMetrics(SmCyVirtualScreen));
-        return (left + (int)(nx * (width - 1)), top + (int)(ny * (height - 1)));
+        int width = GetSystemMetrics(SmCxVirtualScreen);
+        int height = GetSystemMetrics(SmCyVirtualScreen);
+        return ScaleNormalisedPoint(nx, ny, left, top, width, height);
     }
 
     private static string? ArgString(AgentRequest request, string name) =>
@@ -636,6 +706,71 @@ public sealed class AgentServer : IDisposable
             try { lastTask.Wait(TimeSpan.FromSeconds(2)); } catch (AggregateException) { }
         }
         _input.Dispose();
+    }
+
+    internal readonly record struct BoundedLineResult(string? Line, bool TooLong);
+
+    internal sealed class BoundedLineReader
+    {
+        private readonly TextReader _reader;
+        private readonly int _maxChars;
+        private readonly char[] _buffer = new char[4096];
+        private int _pos;
+        private int _len;
+        private bool _skipNextLf;
+
+        public BoundedLineReader(TextReader reader, int maxChars)
+        {
+            _reader = reader;
+            _maxChars = maxChars;
+        }
+
+        public async ValueTask<BoundedLineResult> ReadLineAsync(CancellationToken cancellationToken)
+        {
+            var sb = new StringBuilder();
+            while (true)
+            {
+                if (_pos >= _len)
+                {
+                    _pos = 0;
+                    _len = await _reader.ReadAsync(_buffer.AsMemory(), cancellationToken);
+                    if (_len == 0)
+                    {
+                        return sb.Length == 0
+                            ? new BoundedLineResult(null, false)
+                            : new BoundedLineResult(sb.ToString(), false);
+                    }
+                }
+
+                while (_pos < _len)
+                {
+                    char ch = _buffer[_pos++];
+                    if (_skipNextLf)
+                    {
+                        _skipNextLf = false;
+                        if (ch == '\n') continue;
+                    }
+
+                    if (ch == '\r')
+                    {
+                        _skipNextLf = true;
+                        return new BoundedLineResult(sb.ToString(), false);
+                    }
+
+                    if (ch == '\n')
+                    {
+                        return new BoundedLineResult(sb.ToString(), false);
+                    }
+
+                    if (sb.Length >= _maxChars)
+                    {
+                        return new BoundedLineResult(null, true);
+                    }
+
+                    sb.Append(ch);
+                }
+            }
+        }
     }
 
     private sealed class ClientSession

@@ -31,7 +31,10 @@ from __future__ import annotations
 import hashlib
 import itertools
 import json
+import os
 import shutil
+import tempfile
+import uuid
 from collections.abc import Iterable
 from datetime import datetime, timezone
 from pathlib import Path
@@ -308,8 +311,8 @@ def _trace_digest(trace: SessionTrace) -> str:
     return hashlib.blake2b(payload.encode("utf-8"), digest_size=16).hexdigest()
 
 
-def _split_bucket(trace: SessionTrace) -> int:
-    digest = hashlib.blake2b(trace.model_dump_json().encode("utf-8"), digest_size=8).digest()
+def _split_bucket(session_id: str) -> int:
+    digest = hashlib.blake2b(session_id.encode("utf-8"), digest_size=8).digest()
     return int.from_bytes(digest, "big") % 1000
 
 
@@ -346,13 +349,13 @@ def _load_trace_library(workspace: Path) -> list[SessionTrace]:
     trace_dir = workspace / "traces"
     if not trace_dir.is_dir():
         return []
-    traces: dict[str, SessionTrace] = {}
+    traces_by_session: dict[str, SessionTrace] = {}
     for path in sorted(trace_dir.glob("*.json")):
         if not path.is_file():
             continue
         trace = load_session_trace(path)
-        traces.setdefault(_trace_digest(trace), trace)
-    return [traces[digest] for digest in sorted(traces)]
+        traces_by_session.setdefault(trace.session_id, trace)
+    return [traces_by_session[sid] for sid in sorted(traces_by_session)]
 
 
 def _store_new_traces(
@@ -368,14 +371,14 @@ def _store_new_traces(
             "refusing to learn from unauthorised session trace(s): " + ", ".join(unauthorised)
         )
     prepared = [redact_session_trace(trace) if config.redact_text else trace for trace in traces]
-    existing = {_trace_digest(trace) for trace in _load_trace_library(workspace)}
+    existing_sessions = {trace.session_id for trace in _load_trace_library(workspace)}
     trace_dir = workspace / "traces"
     new_ids: list[str] = []
-    for trace in sorted(prepared, key=lambda item: _trace_digest(item)):
-        digest = _trace_digest(trace)
-        if digest in existing:
+    for trace in sorted(prepared, key=lambda item: (item.session_id, _trace_digest(item))):
+        if trace.session_id in existing_sessions:
             continue
-        existing.add(digest)
+        existing_sessions.add(trace.session_id)
+        digest = _trace_digest(trace)
         filename = f"{slugify_identifier(trace.session_id, max_length=40)}-{digest[:12]}.json"
         save_session_trace(trace, trace_dir / filename)
         new_ids.append(trace.session_id)
@@ -386,34 +389,74 @@ def _split_traces(
     traces: list[SessionTrace],
     config: LearningConfig,
 ) -> tuple[list[SessionTrace], list[SessionTrace]] | None:
-    if len(traces) < config.min_sessions or len(traces) < 2:
+    grouped: dict[str, list[SessionTrace]] = {}
+    for trace in sorted(traces, key=lambda item: (item.session_id, _trace_digest(item))):
+        grouped.setdefault(trace.session_id, []).append(trace)
+    session_ids = sorted(grouped)
+    if len(session_ids) < config.min_sessions or len(session_ids) < 2:
         return None
-    ordered = sorted(traces, key=lambda trace: (_trace_digest(trace), trace.session_id))
     cutoff = round(config.validation_fraction * 1000.0)
-    validation = [trace for trace in ordered if _split_bucket(trace) < cutoff]
-    train = [trace for trace in ordered if _split_bucket(trace) >= cutoff]
-    if not validation:
-        validation = [ordered[0]]
-        train = ordered[1:]
-    elif not train:
-        train = [ordered[-1]]
-        validation = ordered[:-1]
-    if not validation or not train:
+    validation_sids = [sid for sid in session_ids if _split_bucket(sid) < cutoff]
+    train_sids = [sid for sid in session_ids if _split_bucket(sid) >= cutoff]
+    if not validation_sids:
+        validation_sids = [session_ids[0]]
+        train_sids = session_ids[1:]
+    elif not train_sids:
+        train_sids = [session_ids[-1]]
+        validation_sids = session_ids[:-1]
+    if not validation_sids or not train_sids:
         return None
+    train = [trace for sid in train_sids for trace in grouped[sid]]
+    validation = [trace for sid in validation_sids for trace in grouped[sid]]
     return (
         sorted(train, key=lambda trace: trace.session_id),
         sorted(validation, key=lambda trace: trace.session_id),
     )
 
 
-def _clear_directory(path: Path) -> None:
-    if path.exists():
-        shutil.rmtree(path)
+def _replace_directory(staging: Path, destination: Path) -> None:
+    backup: Path | None = None
+    try:
+        if destination.exists():
+            backup = destination.parent / f".{destination.name}.bak-{uuid.uuid4().hex[:8]}"
+            os.replace(destination, backup)
+        try:
+            os.replace(staging, destination)
+        except Exception:
+            if backup is not None and backup.exists() and not destination.exists():
+                os.replace(backup, destination)
+            raise
+    finally:
+        if backup is not None and backup.exists():
+            shutil.rmtree(backup, ignore_errors=True)
 
 
 def _install_bundle(bundle: MinedBundle, destination: Path) -> None:
-    _clear_directory(destination)
-    save_mined_artifacts(bundle, destination)
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(
+        tempfile.mkdtemp(prefix=f".{destination.name}.tmp-", dir=str(destination.parent))
+    )
+    try:
+        save_mined_artifacts(bundle, staging)
+        _replace_directory(staging, destination)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
+
+
+def _archive_bundle(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    staging = Path(
+        tempfile.mkdtemp(prefix=f".{destination.name}.tmp-", dir=str(destination.parent))
+    )
+    try:
+        shutil.copytree(source, staging, dirs_exist_ok=True)
+        _replace_directory(staging, destination)
+    except Exception:
+        if staging.exists():
+            shutil.rmtree(staging, ignore_errors=True)
+        raise
 
 
 def _validate_bundle(bundle: MinedBundle) -> None:
@@ -542,6 +585,7 @@ class SelfLearningLoop:
         split = _split_traces(library, self.config)
         if split is None:
             current_exists = (self._current_dir / "manifest.json").is_file()
+            unique_sessions = len({trace.session_id for trace in library})
             record = LearningCycleRecord(
                 cycle=cycle_no,
                 recorded_at=recorded_at,
@@ -552,7 +596,7 @@ class SelfLearningLoop:
                 current_path="current" if current_exists else None,
                 notes=(
                     f"need at least {self.config.min_sessions} unique authorised "
-                    f"sessions (have {len(library)})"
+                    f"sessions (have {unique_sessions})"
                 ),
             )
             recorded = self._record(state, record)
@@ -648,8 +692,7 @@ class SelfLearningLoop:
             if improved:
                 if current_exists:
                     archive_dir = self.workspace / "archive" / f"cycle-{cycle_no:04d}-previous"
-                    _clear_directory(archive_dir)
-                    shutil.copytree(self._current_dir, archive_dir)
+                    _archive_bundle(self._current_dir, archive_dir)
                     archived_previous = archive_dir.relative_to(self.workspace).as_posix()
                 _install_bundle(best_bundle, self._current_dir)
                 outcome = "promoted"

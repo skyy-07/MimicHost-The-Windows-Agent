@@ -76,6 +76,41 @@ class TestNormalisation:
         assert normalise_record({"UtcTime": "2026-03-04T10:00:00Z"}).ts.year == 2026
         assert normalise_record({"UtcTime": "2026-03-04 10:00:00"}).ts.hour == 10
 
+    @pytest.mark.parametrize("bad_ts", ["not-a-timestamp", "", True, float("inf"), float("nan"), 1e30])
+    def test_unparseable_timestamp_raises(self, bad_ts: object) -> None:
+        from mimichost.telemetry.normalize import _parse_time
+
+        with pytest.raises(ValueError, match="unparseable timestamp"):
+            _parse_time(bad_ts)
+
+    def test_sysmon_events_without_parent_pid_do_not_copy_process_id(self) -> None:
+        for event_id in (3, 11, 13):
+            ev = normalise_record(
+                {
+                    "EventID": event_id,
+                    "Channel": "Microsoft-Windows-Sysmon/Operational",
+                    "UtcTime": "2026-03-04T10:15:30Z",
+                    "ProcessId": "4242",
+                }
+            )
+            assert ev.process_id == 4242
+            assert ev.parent_process_id is None
+
+    def test_security_4688_maps_creator_process_id_to_parent(self) -> None:
+        ev = normalise_record(
+            {
+                "EventID": 4688,
+                "Channel": "Security",
+                "TimeCreated": "2026-03-04 10:15:30",
+                "NewProcessId": "0x200",
+                "ProcessId": "0x100",
+                "NewProcessName": r"C:\Windows\System32\notepad.exe",
+                "ParentProcessName": r"C:\Windows\explorer.exe",
+            }
+        )
+        assert ev.process_id == 0x200
+        assert ev.parent_process_id == 0x100
+
 
 class TestReaders:
     def test_jsonl_roundtrip(self, tmp_path: Path) -> None:

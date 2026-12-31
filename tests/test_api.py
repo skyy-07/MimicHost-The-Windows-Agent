@@ -109,3 +109,70 @@ class TestApi:
                 server_app._RUNS.update(saved_runs)
                 server_app._RUN_PERSONAS.clear()
                 server_app._RUN_PERSONAS.update(saved_run_personas)
+
+
+class TestApiSecurityAndValidation:
+    def test_rejects_disallowed_host_and_cross_origin_requests(self, client: TestClient) -> None:
+        bad_host = client.get("/api/settings", headers={"host": "evil.example"})
+        assert bad_host.status_code == 403
+
+        cross_origin = client.patch(
+            "/api/settings",
+            headers={"origin": "https://evil.example"},
+            json={"values": {"general.default_seed": 1}},
+        )
+        assert cross_origin.status_code == 403
+
+        null_origin = client.post(
+            "/api/settings/reset",
+            headers={"origin": "null"},
+            json={"scope": "user"},
+        )
+        assert null_origin.status_code == 403
+
+        cross_site = client.post(
+            "/api/simulate",
+            headers={"sec-fetch-site": "cross-site"},
+            json={"hours": 0.5},
+        )
+        assert cross_site.status_code == 403
+
+        same_origin = client.get("/api/health", headers={"origin": "http://testserver"})
+        assert same_origin.status_code == 200
+
+    def test_optional_api_token_protects_api_except_health(
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setenv("MIMICHOST_API_TOKEN", "test-secret")
+        assert client.get("/api/health").status_code == 200
+        assert client.get("/api/settings").status_code == 401
+        assert client.patch(
+            "/api/settings",
+            headers={"Authorization": "Bearer wrong"},
+            json={"values": {"general.default_seed": 2}},
+        ).status_code == 401
+        assert client.get(
+            "/api/settings", headers={"Authorization": "Bearer test-secret"}
+        ).status_code == 200
+        assert client.get(
+            "/api/settings", headers={"X-MimicHost-Token": "test-secret"}
+        ).status_code == 200
+
+    @pytest.mark.parametrize("bad_hours", [0, -1, 10.5])
+    def test_demo_validates_hours_bounds(self, client: TestClient, bad_hours: float) -> None:
+        res = client.get(f"/api/demo?hours={bad_hours}")
+        assert res.status_code == 422
+
+    @pytest.mark.parametrize("bad_day", ["not-a-date", ""])
+    def test_simulate_rejects_invalid_day_with_400(self, client: TestClient, bad_day: str) -> None:
+        res = client.post("/api/simulate", json={"day": bad_day, "hours": 0.5})
+        assert res.status_code == 400
+
+    def test_unhandled_error_sanitizes_exception_message(self) -> None:
+        import asyncio
+        import importlib
+
+        server_app = importlib.import_module("mimichost.server.app")
+        resp = asyncio.run(server_app.unhandled(None, RuntimeError("secret db path /foo")))
+        assert resp.status_code == 500
+        assert resp.body == b'{"error":"internal server error"}'

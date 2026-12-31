@@ -275,6 +275,53 @@ class TestLearningHelpers:
         with pytest.raises(ArtifactValidationError):
             SelfLearningLoop(tmp_path / "learning", baseline_bundle=bad)
 
+    def test_install_bundle_is_atomic_on_write_failure(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        import mimichost.learning.loop as loop_mod
+
+        base_trace = load_session_trace(FIXTURE)
+        original = mine_session(base_trace)
+        dest = tmp_path / "current"
+        loop_mod._install_bundle(original, dest)
+        original_manifest = (dest / "manifest.json").read_text(encoding="utf-8")
+
+        def _fail_save(_bundle: object, staging: Path) -> Path:
+            (staging / "partial.tmp").write_text("partial", encoding="utf-8")
+            raise OSError("disk full")
+
+        monkeypatch.setattr(loop_mod, "save_mined_artifacts", _fail_save)
+        with pytest.raises(OSError, match="disk full"):
+            loop_mod._install_bundle(original, dest)
+
+        assert (dest / "manifest.json").read_text(encoding="utf-8") == original_manifest
+        assert not (dest / "partial.tmp").exists()
+        assert not list(tmp_path.glob(".current.tmp-*"))
+
+    def test_store_and_split_group_by_session_id(self, tmp_path: Path) -> None:
+        from mimichost.learning.loop import _split_traces, _store_new_traces
+
+        base = load_session_trace(FIXTURE)
+        copy_a = base.model_copy(update={"session_id": "dup-session", "source": "export-1"})
+        copy_b = base.model_copy(update={"session_id": "dup-session", "source": "export-2"})
+        other = base.model_copy(update={"session_id": "other-session"})
+        cfg = _fast_config(min_sessions=2)
+
+        workspace = tmp_path / "ws"
+        added = _store_new_traces(workspace, [copy_a, copy_b], cfg)
+        assert added == ("dup-session",)
+        assert len(list((workspace / "traces").glob("*.json"))) == 1
+
+        # Two re-exported copies of the same session do not meet min_sessions=2.
+        assert _split_traces([copy_a, copy_b], cfg) is None
+
+        split = _split_traces([copy_a, copy_b, other], cfg)
+        assert split is not None
+        train, val = split
+        train_sids = {t.session_id for t in train}
+        val_sids = {t.session_id for t in val}
+        assert train_sids.isdisjoint(val_sids)
+
 
 class TestLearningCli:
     def test_cli_learn_then_review_and_run(self, tmp_path: Path) -> None:

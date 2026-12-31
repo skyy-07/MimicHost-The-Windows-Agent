@@ -313,7 +313,7 @@ class ScreenStateVerifier:
                             ScreenFinding(
                                 kind="dialog",
                                 label=label,
-                                text=f"{btn_a} / {btn_b}",
+                                text=ocr_result.full_text,
                                 confidence=0.85,
                             )
                         )

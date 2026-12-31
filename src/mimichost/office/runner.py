@@ -771,12 +771,27 @@ class OfficeTaskRunner:
         dialogs = [f for f in result.findings if f.kind == "dialog"]
         if not dialogs:
             return False
-        text = " ".join(f"{finding.label} {finding.text}" for finding in dialogs).lower()
+        parts = [f"{finding.label} {finding.text}" for finding in dialogs]
+        if result.ocr_result is not None and result.ocr_result.full_text:
+            parts.append(result.ocr_result.full_text)
+        text = " ".join(parts).lower()
         if any(pattern.lower() in text for pattern in self.popup.dangerous_patterns):
             return False
+        dialog_hwnd: int | None = None
+        try:
+            active_resp = backend.active_window()
+        except Exception:
+            return False
+        raw_win = active_resp.get("window") if isinstance(active_resp, dict) else None
+        if isinstance(raw_win, dict):
+            raw_handle = raw_win.get("hwnd")
+            if raw_handle is None:
+                raw_handle = raw_win.get("handle")
+            if isinstance(raw_handle, int) and not isinstance(raw_handle, bool) and raw_handle != 0:
+                dialog_hwnd = raw_handle
         for button in self.popup.safe_buttons:
             try:
-                resp = backend.ui_invoke(name=button)
+                resp = backend.ui_invoke(name=button, hwnd=dialog_hwnd, exact_name=True)
             except Exception:
                 resp = {}
             if isinstance(resp, dict) and (
@@ -787,11 +802,19 @@ class OfficeTaskRunner:
             try:
                 target = self.resolver.resolve(
                     backend,
-                    TargetSpec(name=button, label=button, min_match_score=0.9),
+                    TargetSpec(
+                        name=button,
+                        label=button,
+                        hwnd=dialog_hwnd,
+                        min_match_score=0.9,
+                    ),
                 )
             except Exception:
                 target = None
-            if target is not None:
+            if (
+                target is not None
+                and target.matched_text.strip().lower() == button.strip().lower()
+            ):
                 click = self._controller.click_target(
                     backend,
                     target,
@@ -1096,19 +1119,32 @@ class OfficeTaskRunner:
             events = self._keyboard.press_hotkey(keys, t_ms=0.0)
             self._emit_key_events(backend, events)
             return {"mode": "keys", "keys": keys}
+        held_keys: list[str] = []
+        completed = False
         try:
             for key in keys[:-1]:
-                backend.key(_normalise_key(key), True)
-            backend.key(_normalise_key(keys[-1]), True)
-            backend.key(_normalise_key(keys[-1]), False)
+                norm = _normalise_key(key)
+                backend.key(norm, True)
+                held_keys.append(norm)
+            final = _normalise_key(keys[-1])
+            backend.key(final, True)
+            held_keys.append(final)
+            backend.key(final, False)
+            self._pop_held_key(held_keys, final)
             for key in reversed(keys[:-1]):
-                backend.key(_normalise_key(key), False)
+                norm = _normalise_key(key)
+                backend.key(norm, False)
+                self._pop_held_key(held_keys, norm)
+            completed = True
         except Exception as exc:
             raise _StepFailure(
                 "key_failed",
                 f"hotkey failed: {type(exc).__name__}: {exc}",
                 retryable=False,
             ) from exc
+        finally:
+            if not completed:
+                self._release_held_keys(backend, held_keys)
         return {"mode": "keys", "keys": keys}
 
     def _act_wait_element(self, backend: ActuationBackend, step: OfficeStep) -> dict[str, Any]:
@@ -1181,22 +1217,51 @@ class OfficeTaskRunner:
                 retryable=False,
             ) from exc
 
+    @staticmethod
+    def _pop_held_key(held_keys: list[str], key: str) -> None:
+        for idx in range(len(held_keys) - 1, -1, -1):
+            if held_keys[idx] == key:
+                held_keys.pop(idx)
+                return
+
+    @staticmethod
+    def _release_held_keys(backend: ActuationBackend, held_keys: list[str]) -> None:
+        for key in reversed(held_keys):
+            try:
+                backend.key(key, down=False)
+            except Exception as exc:
+                backend.stats.errors.append(
+                    f"cleanup failed to release key {key!r}: {type(exc).__name__}: {exc}"
+                )
+        held_keys.clear()
+
     def _emit_key_events(self, backend: ActuationBackend, events: list[KeyEvent]) -> None:
         prev_t = 0.0
-        for event in events:
-            self.policy.check_aborted()
-            if self.speed > 0 and event.t_ms > prev_t:
-                self._delay((event.t_ms - prev_t) / 1000.0)
-            prev_t = event.t_ms
-            key = _normalise_key(event.key)
-            try:
-                backend.key(key, down=event.is_down)
-            except Exception as exc:
-                raise _StepFailure(
-                    "key_failed",
-                    f"key({key!r}) failed: {type(exc).__name__}: {exc}",
-                    retryable=False,
-                ) from exc
+        held_keys: list[str] = []
+        completed = False
+        try:
+            for event in events:
+                self.policy.check_aborted()
+                if self.speed > 0 and event.t_ms > prev_t:
+                    self._delay((event.t_ms - prev_t) / 1000.0)
+                prev_t = event.t_ms
+                key = _normalise_key(event.key)
+                try:
+                    backend.key(key, down=event.is_down)
+                except Exception as exc:
+                    raise _StepFailure(
+                        "key_failed",
+                        f"key({key!r}) failed: {type(exc).__name__}: {exc}",
+                        retryable=False,
+                    ) from exc
+                if event.is_down:
+                    held_keys.append(key)
+                else:
+                    self._pop_held_key(held_keys, key)
+            completed = True
+        finally:
+            if not completed:
+                self._release_held_keys(backend, held_keys)
 
     # ------------------------------------------------------------------ #
     # timing / helpers

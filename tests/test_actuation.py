@@ -486,3 +486,107 @@ class TestSafetyPolicyCanonicalPaths:
         policy.check_launch("notepad.exe")
         with pytest.raises(PermissionError, match="not in the allow-list"):
             policy.check_launch(r"C:\Temp\notepad.exe")
+
+
+class TestAbortCleanupAndExactUiFlag:
+    def test_replay_plan_releases_held_keys_and_buttons_on_kill_switch(
+        self, persona: Persona, tmp_path: Path
+    ) -> None:
+        flag = tmp_path / "STOP"
+        policy = SafetyPolicy(kill_switch=flag)
+        plan = _plan(
+            [
+                InputEvent(t_ms=0, kind=InputKind.KEY_DOWN, key="ctrl"),
+                InputEvent(t_ms=10, kind=InputKind.KEY_DOWN, key="shift"),
+                InputEvent(t_ms=20, kind=InputKind.MOUSE_DOWN, button="left", x=0.2, y=0.3),
+                InputEvent(t_ms=30, kind=InputKind.KEY_DOWN, key="a"),
+            ],
+            persona,
+        )
+        backend = DryRunBackend()
+
+        def _trigger_after_mouse(_ev: InputEvent, idx: int) -> None:
+            if idx == 2:
+                flag.write_text("stop")
+
+        with pytest.raises(KeyboardInterrupt):
+            replay_plan(
+                plan,
+                backend,
+                persona=persona,
+                speed=0,
+                policy=policy,
+                on_event=_trigger_after_mouse,
+            )
+
+        releases = backend.log[3:]
+        assert [(e["op"], e.get("button") or e.get("key"), e["down"]) for e in releases] == [
+            ("button", "left", False),
+            ("key", "shift", False),
+            ("key", "ctrl", False),
+        ]
+
+    def test_replay_plan_releases_held_keys_on_state_error_and_backend_error(
+        self, persona: Persona
+    ) -> None:
+        from mimichost.actuation import ScreenStateTransitionError
+
+        class FailingStateVerifier:
+            def capture_frame(self, backend: object) -> None:
+                return None
+
+            def verify_transition(self, backend: object, *, before_frame: object = None) -> object:
+                return type("Res", (), {"ok": False, "status": "unexpected_dialog", "message": "boom"})()
+
+        plan = _plan(
+            [
+                InputEvent(t_ms=0, kind=InputKind.KEY_DOWN, key="ctrl"),
+                InputEvent(t_ms=10, kind=InputKind.MARK, label="check"),
+                InputEvent(t_ms=20, kind=InputKind.KEY_UP, key="ctrl"),
+            ],
+            persona,
+        )
+        backend = DryRunBackend()
+        with pytest.raises(ScreenStateTransitionError):
+            replay_plan(
+                plan,
+                backend,
+                persona=persona,
+                speed=0,
+                state_verifier=FailingStateVerifier(),
+                verify_screen_transitions=True,
+            )
+        assert backend.log[-1]["op"] == "key"
+        assert backend.log[-1]["key"] == "ctrl"
+        assert backend.log[-1]["down"] is False
+
+        class MidChordFailBackend(DryRunBackend):
+            def execute(self, op: str, **args: object) -> dict[str, object]:
+                if op == "key" and args.get("key") == "s" and args.get("down") is True:
+                    raise AgentError("injected failure")
+                return super().execute(op, **args)
+
+        chord_plan = _plan(
+            [
+                InputEvent(t_ms=0, kind=InputKind.KEY_DOWN, key="ctrl"),
+                InputEvent(t_ms=10, kind=InputKind.KEY_DOWN, key="s"),
+            ],
+            persona,
+        )
+        fail_backend = MidChordFailBackend()
+        with pytest.raises(AgentError, match="injected failure"):
+            replay_plan(chord_plan, fail_backend, persona=persona, speed=0)
+        assert fail_backend.log[-1] == {**fail_backend.log[-1], "op": "key", "key": "ctrl", "down": False}
+
+    def test_ui_helpers_send_exact_name_only_when_enabled(self) -> None:
+        backend = DryRunBackend()
+        backend.ui_find(name="OK")
+        backend.ui_find(name="OK", exact_name=True)
+        backend.ui_invoke(name="OK", hwnd=42, exact_name=True)
+        backend.ui_set_text("v", name="Field", exact_name=True)
+
+        assert "exact_name" not in backend.log[0]
+        assert backend.log[1]["exact_name"] is True
+        assert backend.log[2]["hwnd"] == 42
+        assert backend.log[2]["exact_name"] is True
+        assert backend.log[3]["exact_name"] is True

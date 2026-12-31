@@ -15,6 +15,7 @@ import posixpath
 import re
 import xml.etree.ElementTree as ET
 import zipfile
+import zlib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -210,6 +211,86 @@ def _load_json(path: Path, *, jsonl: bool, limit: int | None) -> JobBatch:
     return JobBatch(records=tuple(records), source=str(path), fmt=fmt, columns=tuple(columns))
 
 
+_XLSX_MAX_ENTRY_BYTES = 16 * 1024 * 1024
+_XLSX_MAX_TOTAL_BYTES = 64 * 1024 * 1024
+_XLSX_CHUNK_BYTES = 64 * 1024
+
+
+@dataclass(slots=True)
+class _XlsxByteBudget:
+    max_entry_bytes: int = _XLSX_MAX_ENTRY_BYTES
+    max_total_bytes: int = _XLSX_MAX_TOTAL_BYTES
+    total_bytes: int = 0
+
+    def check_declared(self, name: str, declared_size: int) -> None:
+        if declared_size < 0 or declared_size > self.max_entry_bytes:
+            raise JobInputError(
+                f"xlsx entry {name!r} declared size {declared_size} exceeds "
+                f"limit {self.max_entry_bytes} bytes"
+            )
+        if self.total_bytes + declared_size > self.max_total_bytes:
+            raise JobInputError(
+                f"xlsx archive decompressed size exceeds cumulative limit "
+                f"{self.max_total_bytes} bytes at {name!r}"
+            )
+
+    def consume(self, name: str, entry_bytes: int, chunk_len: int) -> None:
+        self.total_bytes += chunk_len
+        if entry_bytes > self.max_entry_bytes:
+            raise JobInputError(
+                f"xlsx entry {name!r} exceeds per-entry decompression limit "
+                f"of {self.max_entry_bytes} bytes"
+            )
+        if self.total_bytes > self.max_total_bytes:
+            raise JobInputError(
+                f"xlsx archive exceeds cumulative decompression limit "
+                f"of {self.max_total_bytes} bytes at {name!r}"
+            )
+
+
+class _BoundedZipStream:
+    """File-like wrapper enforcing per-entry and cumulative byte limits."""
+
+    def __init__(self, zf: zipfile.ZipFile, name: str, budget: _XlsxByteBudget) -> None:
+        self._name = name
+        self._budget = budget
+        self._entry_bytes = 0
+        info = zf.getinfo(name)
+        budget.check_declared(name, info.file_size)
+        self._stream = zf.open(info, "r")
+
+    def read(self, size: int = -1) -> bytes:
+        if size is None or size < 0:
+            chunks: list[bytes] = []
+            while True:
+                chunk = self._stream.read(_XLSX_CHUNK_BYTES)
+                if not chunk:
+                    break
+                self._entry_bytes += len(chunk)
+                self._budget.consume(self._name, self._entry_bytes, len(chunk))
+                chunks.append(chunk)
+            return b"".join(chunks)
+        chunk = self._stream.read(size)
+        if chunk:
+            self._entry_bytes += len(chunk)
+            self._budget.consume(self._name, self._entry_bytes, len(chunk))
+        return chunk
+
+    def close(self) -> None:
+        self._stream.close()
+
+    def __enter__(self) -> _BoundedZipStream:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+
+
+def _read_xlsx_entry(zf: zipfile.ZipFile, name: str, budget: _XlsxByteBudget) -> bytes:
+    with _BoundedZipStream(zf, name, budget) as stream:
+        return stream.read()
+
+
 def _localname(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
@@ -228,21 +309,43 @@ def _xml_text(element: ET.Element) -> str:
     return "".join(node.text or "" for node in element.iter() if _localname(node.tag) == "t")
 
 
-def _xlsx_shared_strings(zf: zipfile.ZipFile) -> list[str]:
+def _xlsx_shared_strings(
+    zf: zipfile.ZipFile,
+    budget: _XlsxByteBudget | None = None,
+) -> list[str]:
+    active_budget = budget if budget is not None else _XlsxByteBudget()
     try:
-        raw = zf.read("xl/sharedStrings.xml")
+        stream = _BoundedZipStream(zf, "xl/sharedStrings.xml", active_budget)
     except KeyError:
         return []
-    root = ET.fromstring(raw)
-    return [_xml_text(child) for child in root if _localname(child.tag) == "si"]
+    strings: list[str] = []
+    root: ET.Element | None = None
+    try:
+        with stream:
+            for event, elem in ET.iterparse(stream, events=("start", "end")):
+                if root is None and event == "start":
+                    root = elem
+                elif event == "end" and _localname(elem.tag) == "si":
+                    strings.append(_xml_text(elem))
+                    elem.clear()
+                    if root is not None:
+                        root.clear()
+    except (ET.ParseError, zlib.error, zipfile.BadZipFile) as exc:
+        raise JobInputError(f"invalid xlsx shared strings: {exc}") from exc
+    return strings
 
 
-def _xlsx_sheet_path(zf: zipfile.ZipFile, sheet: str | None) -> str:
+def _xlsx_sheet_path(
+    zf: zipfile.ZipFile,
+    sheet: str | None,
+    budget: _XlsxByteBudget | None = None,
+) -> str:
+    active_budget = budget if budget is not None else _XlsxByteBudget()
     names = set(zf.namelist())
     try:
-        workbook = ET.fromstring(zf.read("xl/workbook.xml"))
-        rels = ET.fromstring(zf.read("xl/_rels/workbook.xml.rels"))
-    except (KeyError, ET.ParseError) as exc:
+        workbook = ET.fromstring(_read_xlsx_entry(zf, "xl/workbook.xml", active_budget))
+        rels = ET.fromstring(_read_xlsx_entry(zf, "xl/_rels/workbook.xml.rels", active_budget))
+    except (KeyError, ET.ParseError, zlib.error, zipfile.BadZipFile) as exc:
         raise JobInputError(f"invalid xlsx workbook: {exc}") from exc
 
     rel_targets: dict[str, str] = {}
@@ -283,65 +386,100 @@ def _xlsx_sheet_path(zf: zipfile.ZipFile, sheet: str | None) -> str:
     return target.lstrip("/")
 
 
+def _parse_xlsx_row(row: ET.Element, shared: list[str]) -> list[str]:
+    values: dict[int, str] = {}
+    max_col = -1
+    auto_col = 0
+    for cell in (node for node in row if _localname(node.tag) == "c"):
+        ref = cell.attrib.get("r", "")
+        col = _column_index(ref) if ref else auto_col
+        auto_col = col + 1
+        max_col = max(max_col, col)
+        cell_type = cell.attrib.get("t", "")
+        value = ""
+        if cell_type == "inlineStr":
+            for child in cell:
+                if _localname(child.tag) == "is":
+                    value = _xml_text(child)
+                    break
+        else:
+            for child in cell:
+                if _localname(child.tag) == "v":
+                    text = child.text or ""
+                    if cell_type == "s":
+                        try:
+                            value = shared[int(text)]
+                        except (ValueError, IndexError):
+                            value = ""
+                    elif cell_type == "b":
+                        value = "true" if text.strip() == "1" else "false"
+                    else:
+                        value = text
+                    break
+        values[col] = value
+    if max_col < 0:
+        return []
+    return [values.get(i, "") for i in range(max_col + 1)]
+
+
 def _xlsx_rows(
     zf: zipfile.ZipFile,
     sheet_path: str,
     shared: list[str],
+    *,
+    budget: _XlsxByteBudget | None = None,
+    max_rows: int | None = None,
 ) -> list[list[str]]:
+    if max_rows is not None and max_rows <= 0:
+        return []
+    active_budget = budget if budget is not None else _XlsxByteBudget()
     try:
-        root = ET.fromstring(zf.read(sheet_path))
-    except (KeyError, ET.ParseError) as exc:
+        stream = _BoundedZipStream(zf, sheet_path, active_budget)
+    except KeyError as exc:
         raise JobInputError(f"invalid xlsx worksheet {sheet_path}: {exc}") from exc
 
     rows: list[list[str]] = []
-    for row in (node for node in root.iter() if _localname(node.tag) == "row"):
-        values: dict[int, str] = {}
-        max_col = -1
-        auto_col = 0
-        for cell in (node for node in row if _localname(node.tag) == "c"):
-            ref = cell.attrib.get("r", "")
-            col = _column_index(ref) if ref else auto_col
-            auto_col = col + 1
-            max_col = max(max_col, col)
-            cell_type = cell.attrib.get("t", "")
-            value = ""
-            if cell_type == "inlineStr":
-                for child in cell:
-                    if _localname(child.tag) == "is":
-                        value = _xml_text(child)
-                        break
-            else:
-                for child in cell:
-                    if _localname(child.tag) == "v":
-                        text = child.text or ""
-                        if cell_type == "s":
-                            try:
-                                value = shared[int(text)]
-                            except (ValueError, IndexError):
-                                value = ""
-                        elif cell_type == "b":
-                            value = "true" if text.strip() == "1" else "false"
-                        else:
-                            value = text
-                        break
-            values[col] = value
-        if max_col < 0:
-            rows.append([])
-        else:
-            rows.append([values.get(i, "") for i in range(max_col + 1)])
+    sheet_data: ET.Element | None = None
+    try:
+        with stream:
+            for event, elem in ET.iterparse(stream, events=("start", "end")):
+                if event == "start" and _localname(elem.tag) == "sheetData":
+                    sheet_data = elem
+                elif event == "end" and _localname(elem.tag) == "row":
+                    row_values = _parse_xlsx_row(elem, shared)
+                    elem.clear()
+                    if sheet_data is not None:
+                        sheet_data.clear()
+                    if any(str(v).strip() for v in row_values):
+                        rows.append(row_values)
+                        if max_rows is not None and len(rows) >= max_rows:
+                            break
+    except (ET.ParseError, zlib.error, zipfile.BadZipFile) as exc:
+        raise JobInputError(f"invalid xlsx worksheet {sheet_path}: {exc}") from exc
     return rows
 
 
-def _load_xlsx(path: Path, *, sheet: str | None, limit: int | None) -> JobBatch:
+def _load_xlsx(
+    path: Path,
+    *,
+    sheet: str | None,
+    limit: int | None,
+    max_entry_bytes: int = _XLSX_MAX_ENTRY_BYTES,
+    max_total_bytes: int = _XLSX_MAX_TOTAL_BYTES,
+) -> JobBatch:
+    budget = _XlsxByteBudget(
+        max_entry_bytes=max_entry_bytes,
+        max_total_bytes=max_total_bytes,
+    )
+    max_rows = None if limit is None else limit + 1
     try:
         with zipfile.ZipFile(path) as zf:
-            shared = _xlsx_shared_strings(zf)
-            sheet_path = _xlsx_sheet_path(zf, sheet)
-            rows = _xlsx_rows(zf, sheet_path, shared)
-    except (OSError, zipfile.BadZipFile) as exc:
+            shared = _xlsx_shared_strings(zf, budget)
+            sheet_path = _xlsx_sheet_path(zf, sheet, budget)
+            non_empty = _xlsx_rows(zf, sheet_path, shared, budget=budget, max_rows=max_rows)
+    except (OSError, zipfile.BadZipFile, zlib.error) as exc:
         raise JobInputError(f"cannot read xlsx {path}: {exc}") from exc
 
-    non_empty = [row for row in rows if any(str(v).strip() for v in row)]
     if not non_empty:
         return JobBatch(records=(), source=str(path), fmt="xlsx")
 
