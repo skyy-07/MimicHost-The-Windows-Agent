@@ -34,6 +34,11 @@ __all__ = [
 ]
 
 _TIME_KEYS = ("TimeCreated", "UtcTime", "@timestamp", "timestamp", "time", "EventTime")
+# Python 3.10 strptime("%f") and fromisoformat() accept at most 6 fractional digits;
+# Windows/Sysmon timestamps emit 7 (100ns ticks).
+_ISO_FRACTION_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}\.\d{6})\d+((?:Z|[+-]\d{2}:?\d{2})?)$"
+)
 
 
 class SysmonFields:
@@ -92,6 +97,7 @@ def _parse_time(value: Any) -> datetime:
     text = str(value).strip()
     if not text:
         raise ValueError(f"unparseable timestamp: {value!r}")
+    text = _ISO_FRACTION_RE.sub(r"\1\2", text)
     for fmt in (
         "%Y-%m-%dT%H:%M:%S.%f%z",
         "%Y-%m-%dT%H:%M:%S%z",
