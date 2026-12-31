@@ -634,6 +634,18 @@ class TestScreenStateVerifier:
         )
         assert benign_res.ok is True
 
+    def test_button_pair_dialog_preserves_full_ocr_text(self) -> None:
+        ocr = _ocr_result(
+            ("Permanently delete all invoices?", []),
+            ("OK Cancel", []),
+        )
+        verifier = ScreenStateVerifier(ocr_engine=_FakeOcrEngine([ocr]))
+        findings = verifier.detect_findings(ocr)
+        dialog_findings = [f for f in findings if f.kind == "dialog"]
+        assert dialog_findings
+        assert "delete" in dialog_findings[0].text.lower()
+        assert "permanently delete all invoices?" in dialog_findings[0].text.lower()
+
     def test_error_banner_ignores_preexisting_baseline_line(self) -> None:
         old_line = ("Connection lost earlier in log", [])
         backend = _MockDesktopBackend(

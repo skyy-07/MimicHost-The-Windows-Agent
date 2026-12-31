@@ -95,7 +95,8 @@ public static class UiAutomationManager
         int maxDepth = 6,
         int maxResults = 20,
         int maxNodes = DefaultFindMaxNodes,
-        int timeoutMs = DefaultFindTimeoutMs)
+        int timeoutMs = DefaultFindTimeoutMs,
+        bool exactName = false)
     {
         int depthLimit = Math.Clamp(maxDepth, 1, 12);
         int resultLimit = Math.Clamp(maxResults, 1, 200);
@@ -118,7 +119,7 @@ public static class UiAutomationManager
             var (current, depth) = queue.Dequeue();
             visited++;
             var info = TryInspect(current, depth);
-            if (info is not null && Matches(info, name, automationId, normType))
+            if (info is not null && Matches(info, name, automationId, normType, exactName))
             {
                 results.Add(info);
             }
@@ -142,9 +143,10 @@ public static class UiAutomationManager
         string? name = null,
         string? automationId = null,
         string? controlType = null,
-        long? hwnd = null)
+        long? hwnd = null,
+        bool exactName = false)
     {
-        var match = FindFirstRaw(name, automationId, controlType, hwnd);
+        var match = FindFirstRaw(name, automationId, controlType, hwnd, exactName: exactName);
         if (match is null) return null;
 
         var (element, info) = match.Value;
@@ -177,9 +179,10 @@ public static class UiAutomationManager
         string? name = null,
         string? automationId = null,
         string? controlType = null,
-        long? hwnd = null)
+        long? hwnd = null,
+        bool exactName = false)
     {
-        var match = FindFirstRaw(name, automationId, controlType, hwnd);
+        var match = FindFirstRaw(name, automationId, controlType, hwnd, exactName: exactName);
         if (match is null) return null;
 
         var (element, info) = match.Value;
@@ -203,7 +206,8 @@ public static class UiAutomationManager
         string? controlType,
         long? hwnd,
         int maxNodes = DefaultFindMaxNodes,
-        int timeoutMs = DefaultFindTimeoutMs)
+        int timeoutMs = DefaultFindTimeoutMs,
+        bool exactName = false)
     {
         int nodeLimit = Math.Clamp(maxNodes, 1, MaxFindMaxNodes);
         int timeoutLimit = Math.Clamp(timeoutMs, 50, MaxFindTimeoutMs);
@@ -222,7 +226,7 @@ public static class UiAutomationManager
             var (current, depth) = queue.Dequeue();
             visited++;
             var info = TryInspect(current, depth);
-            if (info is not null && info.Enabled && Matches(info, name, automationId, normType))
+            if (info is not null && info.Enabled && Matches(info, name, automationId, normType, exactName))
             {
                 return (current, info);
             }
@@ -341,16 +345,22 @@ public static class UiAutomationManager
             : trimmed;
     }
 
-    private static bool Matches(
+    internal static bool Matches(
         UiElementInfo info,
         string? name,
         string? automationId,
-        string? normType)
+        string? normType,
+        bool exactName = false)
     {
-        if (!string.IsNullOrWhiteSpace(name) &&
-            !info.Name.Contains(name, StringComparison.OrdinalIgnoreCase))
+        if (!string.IsNullOrWhiteSpace(name))
         {
-            return false;
+            bool nameMatches = exactName
+                ? string.Equals(info.Name.Trim(), name.Trim(), StringComparison.OrdinalIgnoreCase)
+                : info.Name.Contains(name, StringComparison.OrdinalIgnoreCase);
+            if (!nameMatches)
+            {
+                return false;
+            }
         }
         if (!string.IsNullOrWhiteSpace(automationId) &&
             !string.Equals(info.AutomationId, automationId, StringComparison.OrdinalIgnoreCase))

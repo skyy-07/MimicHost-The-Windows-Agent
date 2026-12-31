@@ -61,4 +61,23 @@ public sealed class InterceptionAndUiaTests
         Assert.False(UiAutomationManager.WithinBudget(500, 500, 100, 2000));
         Assert.False(UiAutomationManager.WithinBudget(10, 500, 2000, 2000));
     }
+
+    [Fact]
+    public void Matches_RespectsExactNameFlag()
+    {
+        var book = new UiAutomationManager.UiElementInfo(
+            "Book", "", "Button", "", 0, 0, 10, 10, 5, 5, true, false, 1);
+        var closeAccount = new UiAutomationManager.UiElementInfo(
+            "Close Account", "", "Button", "", 0, 0, 10, 10, 5, 5, true, false, 1);
+        var okPadded = new UiAutomationManager.UiElementInfo(
+            " OK ", "", "Button", "", 0, 0, 10, 10, 5, 5, true, false, 1);
+
+        Assert.True(UiAutomationManager.Matches(book, "OK", null, null, exactName: false));
+        Assert.False(UiAutomationManager.Matches(book, "OK", null, null, exactName: true));
+
+        Assert.True(UiAutomationManager.Matches(closeAccount, "Close", null, null, exactName: false));
+        Assert.False(UiAutomationManager.Matches(closeAccount, "Close", null, null, exactName: true));
+
+        Assert.True(UiAutomationManager.Matches(okPadded, "ok", null, null, exactName: true));
+    }
 }

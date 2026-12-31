@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import csv
 import json
+import math
 import re
 from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
@@ -33,6 +34,11 @@ __all__ = [
 ]
 
 _TIME_KEYS = ("TimeCreated", "UtcTime", "@timestamp", "timestamp", "time", "EventTime")
+# Python 3.10 strptime("%f") and fromisoformat() accept at most 6 fractional digits;
+# Windows/Sysmon timestamps emit 7 (100ns ticks).
+_ISO_FRACTION_RE = re.compile(
+    r"^(\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}\.\d{6})\d+((?:Z|[+-]\d{2}:?\d{2})?)$"
+)
 
 
 class SysmonFields:
@@ -72,14 +78,26 @@ def _first(record: dict[str, Any], keys: Iterable[str], default: Any = "") -> An
 def _parse_time(value: Any) -> datetime:
     if isinstance(value, datetime):
         return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
+    if isinstance(value, bool):
+        raise ValueError(f"unparseable timestamp: {value!r}")
     if isinstance(value, (int, float)):
-        # Heuristic: Windows FILETIME (100ns since 1601) vs Unix epoch.
-        if value > 1e17:
-            return datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(
-                microseconds=value / 10
-            )
-        return datetime.fromtimestamp(value, tz=timezone.utc)
+        if not math.isfinite(value):
+            raise ValueError(f"unparseable timestamp: {value!r}")
+        try:
+            # Heuristic: Windows FILETIME (100ns since 1601) vs Unix epoch.
+            if value > 1e17:
+                return datetime(1601, 1, 1, tzinfo=timezone.utc) + timedelta(
+                    microseconds=value / 10
+                )
+            return datetime.fromtimestamp(value, tz=timezone.utc)
+        except (OverflowError, OSError, ValueError) as exc:
+            raise ValueError(f"unparseable timestamp: {value!r}") from exc
+    if value is None:
+        raise ValueError("unparseable timestamp: None")
     text = str(value).strip()
+    if not text:
+        raise ValueError(f"unparseable timestamp: {value!r}")
+    text = _ISO_FRACTION_RE.sub(r"\1\2", text)
     for fmt in (
         "%Y-%m-%dT%H:%M:%S.%f%z",
         "%Y-%m-%dT%H:%M:%S%z",
@@ -94,9 +112,10 @@ def _parse_time(value: Any) -> datetime:
         except ValueError:
             continue
     try:
-        return datetime.fromisoformat(text.replace("Z", "+00:00"))
-    except ValueError:
-        return datetime.now(tz=timezone.utc)
+        dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+    except ValueError as exc:
+        raise ValueError(f"unparseable timestamp: {value!r}") from exc
 
 
 def _channel_of(record: dict[str, Any]) -> Channel:
@@ -112,6 +131,43 @@ def _channel_of(record: dict[str, Any]) -> Channel:
     return Channel.SYSMON
 
 
+def _channel_field_map(channel: Channel, event_id: int) -> dict[str, tuple[str, ...]]:
+    """Return channel- and event-scoped field precedence lists."""
+    if channel is Channel.SYSMON:
+        return {
+            "image": (SysmonFields.IMAGE, "image"),
+            "parent_image": (SysmonFields.PARENT_IMAGE, "parent_image"),
+            "user": (SysmonFields.USER, "user"),
+            "process_id": (SysmonFields.PROCESS_ID,),
+            "parent_process_id": (SysmonFields.PARENT_PROCESS_ID,),
+        }
+    if channel is Channel.SECURITY:
+        if event_id == 4688:
+            # In Security Event 4688, ProcessId is the creator (parent) PID and
+            # NewProcessId is the newly created process PID.
+            return {
+                "image": ("NewProcessName", "ProcessName", "image"),
+                "parent_image": ("ParentProcessName", "parent_image"),
+                "user": ("SubjectUserName", SysmonFields.USER, "user"),
+                "process_id": ("NewProcessId",),
+                "parent_process_id": (SysmonFields.PARENT_PROCESS_ID, SysmonFields.PROCESS_ID),
+            }
+        return {
+            "image": ("NewProcessName", "ProcessName", "image"),
+            "parent_image": ("ParentProcessName", "parent_image"),
+            "user": ("SubjectUserName", SysmonFields.USER, "user"),
+            "process_id": ("NewProcessId", SysmonFields.PROCESS_ID),
+            "parent_process_id": (SysmonFields.PARENT_PROCESS_ID,),
+        }
+    return {
+        "image": (SysmonFields.IMAGE, "NewProcessName", "ProcessName", "image"),
+        "parent_image": (SysmonFields.PARENT_IMAGE, "ParentProcessName", "parent_image"),
+        "user": (SysmonFields.USER, "SubjectUserName", "user"),
+        "process_id": (SysmonFields.PROCESS_ID, "NewProcessId"),
+        "parent_process_id": (SysmonFields.PARENT_PROCESS_ID,),
+    }
+
+
 def normalise_record(record: dict[str, Any], channel: Channel | None = None) -> TelemetryEvent:
     """Map one raw record onto the canonical model."""
     channel = channel or _channel_of(record)
@@ -120,8 +176,9 @@ def normalise_record(record: dict[str, Any], channel: Channel | None = None) -> 
     except (TypeError, ValueError):
         event_id = 0
 
-    image = str(_first(record, (SysmonFields.IMAGE, "NewProcessName", "ProcessName", "image")))
-    parent = str(_first(record, (SysmonFields.PARENT_IMAGE, "ParentProcessName", "parent_image")))
+    fields = _channel_field_map(channel, event_id)
+    image = str(_first(record, fields["image"]))
+    parent = str(_first(record, fields["parent_image"]))
     target = str(
         _first(
             record,
@@ -140,12 +197,12 @@ def normalise_record(record: dict[str, Any], channel: Channel | None = None) -> 
         channel=channel,
         event_id=event_id,
         host=str(_first(record, ("Computer", "host", "Hostname"))),
-        user=str(_first(record, (SysmonFields.USER, "SubjectUserName", "user"))),
+        user=str(_first(record, fields["user"])),
         image=image,
         parent_image=parent,
         command_line=str(_first(record, (SysmonFields.COMMAND_LINE, "command_line"))),
-        process_id=_maybe_int(_first(record, (SysmonFields.PROCESS_ID, "NewProcessId"))),
-        parent_process_id=_maybe_int(_first(record, (SysmonFields.PARENT_PROCESS_ID, "ProcessId"))),
+        process_id=_maybe_int(_first(record, fields["process_id"])),
+        parent_process_id=_maybe_int(_first(record, fields["parent_process_id"])),
         target=target,
         raw={k: _stringify(v) for k, v in record.items()},
     )

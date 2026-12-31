@@ -13,7 +13,7 @@ import pytest
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
-from mimichost.actuation import ActuationBackend, DryRunBackend, SafetyPolicy
+from mimichost.actuation import ActuationBackend, AgentError, DryRunBackend, SafetyPolicy
 from mimichost.cli import app
 from mimichost.office import (
     JobInputError,
@@ -965,4 +965,247 @@ def test_job_batch_from_records_helper() -> None:
     assert batch.columns == ("id", "n")
     with pytest.raises(JobInputError, match="mapping"):
         job_batch_from_records([["not", "mapping"]])  # type: ignore[list-item]
+
+
+def test_dismiss_popup_uses_full_ocr_text_hwnd_and_exact_match() -> None:
+    from mimichost.perception import BoundingBox, OcrLine, ScreenFinding
+
+    workflow = OfficeWorkflow.model_validate(
+        {
+            "id": "popup-hardening",
+            "steps": [{"id": "w", "kind": "wait", "seconds": 0.0}],
+        }
+    )
+
+    class _HandleBackend(_MockBackend):
+        def __init__(self, handle: int) -> None:
+            super().__init__()
+            self.handle = handle
+
+        def execute(self, op: str, **args: Any) -> dict[str, Any]:
+            if op == "active_window":
+                return {
+                    "window": {
+                        "handle": self.handle,
+                        "process": self.window,
+                        "title": "Prompt",
+                        "focused": True,
+                    }
+                }
+            return super().execute(op, **args)
+
+    # Dangerous text in ocr_result blocks dismissal even if finding.text only has button pair.
+    danger_result = TransitionResult(
+        ok=False,
+        status="unexpected_dialog",
+        findings=(ScreenFinding(kind="dialog", label="dialog buttons (ok/cancel)", text="ok / cancel"),),
+        ocr_result=OcrResult(
+            lines=(
+                OcrLine(
+                    text="Delete all invoices permanently?",
+                    bbox=BoundingBox(0, 0, 200, 20),
+                ),
+                OcrLine(
+                    text="OK Cancel",
+                    bbox=BoundingBox(0, 30, 120, 20),
+                ),
+            ),
+        ),
+        message="dialog",
+    )
+    danger_backend = _HandleBackend(handle=1234)
+    danger_runner = OfficeTaskRunner(
+        danger_backend,
+        workflow,
+        resolver=_FakeResolver(),
+        state_verifier=_FakeVerifier([danger_result]),
+        popup=PopupPolicy(safe_buttons=("OK",), settle_s=0.0),
+        speed=0,
+    )
+    assert danger_runner._dismiss_popup(danger_backend, danger_result, 0.0) is False
+    assert not any(entry["op"] == "ui_invoke" for entry in danger_backend.log)
+
+    # Safe dialog scopes ui_invoke by active window handle and sets exact_name=True.
+    safe_result = TransitionResult(
+        ok=False,
+        status="unexpected_dialog",
+        findings=(ScreenFinding(kind="dialog", label="Update available", text="Click OK to continue"),),
+        message="dialog",
+    )
+    safe_backend = _HandleBackend(handle=9876)
+    safe_runner = OfficeTaskRunner(
+        safe_backend,
+        workflow,
+        resolver=_FakeResolver(),
+        state_verifier=_FakeVerifier([safe_result]),
+        popup=PopupPolicy(safe_buttons=("OK",), settle_s=0.0),
+        speed=0,
+    )
+    assert safe_runner._dismiss_popup(safe_backend, safe_result, 0.0) is True
+    invokes = [entry for entry in safe_backend.log if entry["op"] == "ui_invoke"]
+    assert len(invokes) == 1
+    assert invokes[0]["hwnd"] == 9876
+    assert invokes[0]["exact_name"] is True
+
+    # Fallback OCR/resolver must not click substring control like "Book" for "OK".
+    class _NoInvokeBackend(_HandleBackend):
+        def execute(self, op: str, **args: Any) -> dict[str, Any]:
+            if op == "ui_invoke":
+                return {"invoked": False, "method": "none"}
+            return super().execute(op, **args)
+
+    class _SubstringResolver(_FakeResolver):
+        def resolve(self, backend: object, target: TargetSpec, *, screen: dict[str, int] | None = None) -> GroundedTarget | None:
+            hit = super().resolve(backend, target, screen=screen)
+            assert hit is not None
+            return GroundedTarget(
+                source="uia",
+                element=hit.element,
+                screen=hit.screen,
+                normalised_center=hit.normalised_center,
+                width_px=hit.width_px,
+                height_px=hit.height_px,
+                matched_text="Book",
+            )
+
+    sub_backend = _NoInvokeBackend(handle=5555)
+    sub_runner = OfficeTaskRunner(
+        sub_backend,
+        workflow,
+        resolver=_SubstringResolver(),
+        state_verifier=_FakeVerifier([safe_result]),
+        popup=PopupPolicy(safe_buttons=("OK",), settle_s=0.0),
+        speed=0,
+    )
+    assert sub_runner._dismiss_popup(sub_backend, safe_result, 0.0) is False
+    assert not any(entry["op"] == "button" for entry in sub_backend.log)
+
+
+def test_office_hotkey_and_emit_key_events_release_held_keys_on_abort(tmp_path: Path) -> None:
+    from mimichost.kinematics import KeyEvent
+
+    class _FailSecondKeyBackend(_MockBackend):
+        def execute(self, op: str, **args: Any) -> dict[str, Any]:
+            if op == "key" and args.get("key") == "s" and args.get("down") is True:
+                raise AgentError("key rejected")
+            return super().execute(op, **args)
+
+    wf = OfficeWorkflow.model_validate(
+        {"id": "hk", "steps": [{"id": "s1", "kind": "hotkey", "keys": ["ctrl", "shift", "s"]}]}
+    )
+    backend = _FailSecondKeyBackend()
+    runner = OfficeTaskRunner(backend, wf, speed=0)
+    res = runner.execute_job(JobRecord(record_id="1"))
+    assert res.status == "failed"
+    key_ops = [(e["key"], e["down"]) for e in backend.log if e["op"] == "key"]
+    assert key_ops == [
+        ("ctrl", True),
+        ("shift", True),
+        ("shift", False),
+        ("ctrl", False),
+    ]
+
+    # Kill-switch during _emit_key_events releases held modifier key.
+    flag = tmp_path / "STOP"
+
+    class _KillOnFirstKeyBackend(_MockBackend):
+        def execute(self, op: str, **args: Any) -> dict[str, Any]:
+            result = super().execute(op, **args)
+            if op == "key" and args.get("key") == "ctrl" and args.get("down") is True:
+                flag.write_text("stop")
+            return result
+
+    kill_backend = _KillOnFirstKeyBackend()
+    kill_runner = OfficeTaskRunner(
+        kill_backend,
+        wf,
+        policy=SafetyPolicy(kill_switch=flag),
+        pace=PaceConfig(enabled=True),
+        speed=0,
+    )
+    events = [
+        KeyEvent(t_ms=0.0, key="ctrl", is_down=True),
+        KeyEvent(t_ms=10.0, key="a", is_down=True),
+        KeyEvent(t_ms=20.0, key="a", is_down=False),
+        KeyEvent(t_ms=30.0, key="ctrl", is_down=False),
+    ]
+    with pytest.raises(KeyboardInterrupt):
+        kill_runner._emit_key_events(kill_backend, events)
+    assert [(e["key"], e["down"]) for e in kill_backend.log if e["op"] == "key"] == [
+        ("ctrl", True),
+        ("ctrl", False),
+    ]
+
+
+def test_load_xlsx_enforces_decompression_limits_and_streams_limit(tmp_path: Path) -> None:
+    from mimichost.office.jobs import _load_xlsx
+
+    path = tmp_path / "tickets.xlsx"
+    _write_xlsx(path)
+
+    # Declared per-entry cap rejects oversized worksheet before full parsing.
+    with pytest.raises(JobInputError, match="exceeds"):
+        _load_xlsx(path, sheet=None, limit=None, max_entry_bytes=64, max_total_bytes=1024)
+
+    # Cumulative cap across entries rejects archive even when each entry fits.
+    with pytest.raises(JobInputError, match="cumulative"):
+        _load_xlsx(path, sheet=None, limit=None, max_entry_bytes=4096, max_total_bytes=300)
+
+    # Streaming with limit=1 stops before trailing malformed XML row is parsed.
+    ns = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"'
+    rel_ns = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"'
+    stream_path = tmp_path / "stream.xlsx"
+    with zipfile.ZipFile(stream_path, "w") as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<?xml version="1.0"?><workbook {ns} {rel_ns}><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+        )
+        zf.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<?xml version="1.0"?><worksheet {ns}><sheetData>'
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c></row>'
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>R-1</t></is></c></row>'
+            '<row r="3"><c r="A3" t="inlineStr"><is><t>' + ("X" * 40000) + '</t></is></row>'
+            '<broken-xml-never-reached',
+        )
+    # limit=1 stops after header + R-1 without parsing trailing malformed XML.
+    one = load_jobs(stream_path, limit=1)
+    assert [r.record_id for r in one] == ["R-1"]
+    zero = load_jobs(stream_path, limit=0)
+    assert zero.columns == ("id",)
+    assert len(zero) == 0
+
+    # Actual decompressed cap catches an entry whose declared size passes check_declared.
+    spoof_path = tmp_path / "spoof.xlsx"
+    with zipfile.ZipFile(spoof_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.writestr(
+            "xl/workbook.xml",
+            f'<?xml version="1.0"?><workbook {ns} {rel_ns}><sheets><sheet name="S" sheetId="1" r:id="rId1"/></sheets></workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Target="worksheets/sheet1.xml"/></Relationships>',
+        )
+        payload = (
+            f'<?xml version="1.0"?><worksheet {ns}><sheetData>'
+            '<row r="1"><c r="A1" t="inlineStr"><is><t>id</t></is></c></row>'
+            '<row r="2"><c r="A2" t="inlineStr"><is><t>' + ("A" * 5000) + "</t></is></c></row>"
+            "</sheetData></worksheet>"
+        ).encode("utf-8")
+        zf.writestr("xl/worksheets/sheet1.xml", payload)
+
+    import unittest.mock
+
+    from mimichost.office.jobs import _XlsxByteBudget
+
+    with (
+        unittest.mock.patch.object(_XlsxByteBudget, "check_declared", return_value=None),
+        pytest.raises(JobInputError, match="per-entry decompression limit"),
+    ):
+        _load_xlsx(spoof_path, sheet=None, limit=None, max_entry_bytes=1024, max_total_bytes=4096)
+
 

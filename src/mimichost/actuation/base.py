@@ -288,6 +288,7 @@ class ActuationBackend(ABC):
         hwnd: int | None = None,
         max_depth: int = 6,
         max_results: int = 20,
+        exact_name: bool = False,
     ) -> dict[str, Any]:
         args: dict[str, Any] = {"max_depth": max_depth, "max_results": max_results}
         if name is not None:
@@ -298,6 +299,8 @@ class ActuationBackend(ABC):
             args["control_type"] = control_type
         if hwnd is not None:
             args["hwnd"] = hwnd
+        if exact_name:
+            args["exact_name"] = True
         return self.execute("ui_find", **args)
 
     def ui_invoke(
@@ -307,6 +310,7 @@ class ActuationBackend(ABC):
         automation_id: str | None = None,
         control_type: str | None = None,
         hwnd: int | None = None,
+        exact_name: bool = False,
     ) -> dict[str, Any]:
         args: dict[str, Any] = {}
         if name is not None:
@@ -317,6 +321,8 @@ class ActuationBackend(ABC):
             args["control_type"] = control_type
         if hwnd is not None:
             args["hwnd"] = hwnd
+        if exact_name:
+            args["exact_name"] = True
         return self.execute("ui_invoke", **args)
 
     def ui_set_text(
@@ -327,6 +333,7 @@ class ActuationBackend(ABC):
         automation_id: str | None = None,
         control_type: str | None = None,
         hwnd: int | None = None,
+        exact_name: bool = False,
     ) -> dict[str, Any]:
         args: dict[str, Any] = {"text": text}
         if name is not None:
@@ -337,6 +344,8 @@ class ActuationBackend(ABC):
             args["control_type"] = control_type
         if hwnd is not None:
             args["hwnd"] = hwnd
+        if exact_name:
+            args["exact_name"] = True
         return self.execute("ui_set_text", **args)
 
     def wait_for_element(
@@ -1156,6 +1165,37 @@ def _normalise_key(name: str) -> str:
     return _KEY_ALIASES.get(name, name)
 
 
+def _pop_last(stack: list[str], item: str) -> None:
+    for idx in range(len(stack) - 1, -1, -1):
+        if stack[idx] == item:
+            stack.pop(idx)
+            return
+
+
+def _release_held(
+    backend: ActuationBackend,
+    *,
+    held_keys: list[str],
+    held_buttons: list[str],
+) -> None:
+    for btn in reversed(held_buttons):
+        try:
+            backend.button(btn, False)
+        except Exception as exc:
+            backend.stats.errors.append(
+                f"cleanup failed to release button {btn!r}: {type(exc).__name__}: {exc}"
+            )
+    for key in reversed(held_keys):
+        try:
+            backend.key(key, False)
+        except Exception as exc:
+            backend.stats.errors.append(
+                f"cleanup failed to release key {key!r}: {type(exc).__name__}: {exc}"
+            )
+    held_buttons.clear()
+    held_keys.clear()
+
+
 def replay_plan(
     plan: RunPlan,
     backend: ActuationBackend,
@@ -1194,37 +1234,47 @@ def replay_plan(
 
     started = time.monotonic()
     app_execs = _app_executables(persona)
+    held_keys: list[str] = []
+    held_buttons: list[str] = []
+    completed = False
 
-    for index, ev in enumerate(plan.inputs):
-        if policy is not None:
-            policy.check_aborted()
-        if speed > 0:
-            target = started + (ev.t_ms / 1000.0) / speed
-            remaining = target - time.monotonic()
-            while remaining > 0:
-                if policy is not None and policy.kill_switch is not None:
-                    time.sleep(min(remaining, _MAX_SLEEP_CHUNK_S))
-                    policy.check_aborted()
-                else:
-                    time.sleep(remaining)
+    try:
+        for index, ev in enumerate(plan.inputs):
+            if policy is not None:
+                policy.check_aborted()
+            if speed > 0:
+                target = started + (ev.t_ms / 1000.0) / speed
                 remaining = target - time.monotonic()
-        if before_event is not None:
-            before_event(ev, index)
-        try:
-            _dispatch(
-                backend,
-                ev,
-                app_execs,
-                policy,
-                verify_windows=verify_windows,
-                state_verifier=state_verifier if verify_screen_transitions else None,
-                abort_on_state_error=abort_on_state_error,
-            )
-        except PermissionError as exc:
-            backend.stats.errors.append(str(exc))
-        finally:
-            if on_event is not None:
-                on_event(ev, index)
+                while remaining > 0:
+                    if policy is not None and policy.kill_switch is not None:
+                        time.sleep(min(remaining, _MAX_SLEEP_CHUNK_S))
+                        policy.check_aborted()
+                    else:
+                        time.sleep(remaining)
+                    remaining = target - time.monotonic()
+            if before_event is not None:
+                before_event(ev, index)
+            try:
+                _dispatch(
+                    backend,
+                    ev,
+                    app_execs,
+                    policy,
+                    verify_windows=verify_windows,
+                    state_verifier=state_verifier if verify_screen_transitions else None,
+                    abort_on_state_error=abort_on_state_error,
+                    held_keys=held_keys,
+                    held_buttons=held_buttons,
+                )
+            except PermissionError as exc:
+                backend.stats.errors.append(str(exc))
+            finally:
+                if on_event is not None:
+                    on_event(ev, index)
+        completed = True
+    finally:
+        if not completed:
+            _release_held(backend, held_keys=held_keys, held_buttons=held_buttons)
 
     backend.stats.wall_seconds = time.monotonic() - started
     return backend.stats
@@ -1290,21 +1340,32 @@ def _dispatch(
     verify_windows: bool = False,
     state_verifier: ScreenStateVerifierLike | None = None,
     abort_on_state_error: bool = True,
+    held_keys: list[str] | None = None,
+    held_buttons: list[str] | None = None,
 ) -> None:
     if ev.kind is InputKind.MOUSE_MOVE:
         if ev.x is not None and ev.y is not None:
             backend.move(ev.x, ev.y)
     elif ev.kind in (InputKind.MOUSE_DOWN, InputKind.MOUSE_UP):
-        backend.button(
-            ev.button or "left",
-            ev.kind is InputKind.MOUSE_DOWN,
-            ev.x,
-            ev.y,
-        )
+        btn = ev.button or "left"
+        is_down = ev.kind is InputKind.MOUSE_DOWN
+        backend.button(btn, is_down, ev.x, ev.y)
+        if held_buttons is not None:
+            if is_down:
+                held_buttons.append(btn)
+            else:
+                _pop_last(held_buttons, btn)
     elif ev.kind is InputKind.WHEEL:
         backend.wheel(ev.wheel_delta or 0)
     elif ev.kind in (InputKind.KEY_DOWN, InputKind.KEY_UP):
-        backend.key(_normalise_key(ev.key or ""), ev.kind is InputKind.KEY_DOWN)
+        key = _normalise_key(ev.key or "")
+        is_down = ev.kind is InputKind.KEY_DOWN
+        backend.key(key, is_down)
+        if held_keys is not None:
+            if is_down:
+                held_keys.append(key)
+            else:
+                _pop_last(held_keys, key)
     elif ev.kind is InputKind.APP_LAUNCH:
         app_name = ev.app or ""
         exe = app_execs.get(app_name)

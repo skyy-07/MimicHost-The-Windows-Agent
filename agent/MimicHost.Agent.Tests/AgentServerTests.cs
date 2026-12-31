@@ -20,22 +20,38 @@ public sealed class AgentServerTests
         await using var harness = await ServerHarness.StartAsync(policy);
         using var client = await harness.ConnectAsync();
 
-        var wrong = await client.SendRequestAsync(1, "hello", new { token = "wrong" });
+        await client.SendRequestOnlyAsync(1, "hello", new { token = "wrong" });
+        using (var c1 = new CancellationTokenSource(TestTimeout))
+            await harness.Time.WaitForScheduledTimerCountAsync(1, c1.Token);
+        harness.Time.Advance(TimeSpan.FromMilliseconds(200));
+        var wrong = await client.ReadReplyAsync();
         Assert.Equal(1, wrong.Id);
         Assert.False(wrong.Ok);
         Assert.Equal("invalid handshake token", wrong.Error);
 
-        var missing = await client.SendRequestAsync(2, "hello");
+        await client.SendRequestOnlyAsync(2, "hello");
+        using (var c2 = new CancellationTokenSource(TestTimeout))
+            await harness.Time.WaitForScheduledTimerCountAsync(2, c2.Token);
+        harness.Time.Advance(TimeSpan.FromMilliseconds(400));
+        var missing = await client.ReadReplyAsync();
         Assert.Equal(2, missing.Id);
         Assert.False(missing.Ok);
         Assert.Equal("invalid handshake token", missing.Error);
 
-        var empty = await client.SendRequestAsync(3, "hello", new { token = "" });
+        await client.SendRequestOnlyAsync(3, "hello", new { token = "" });
+        using (var c3 = new CancellationTokenSource(TestTimeout))
+            await harness.Time.WaitForScheduledTimerCountAsync(3, c3.Token);
+        harness.Time.Advance(TimeSpan.FromMilliseconds(800));
+        var empty = await client.ReadReplyAsync();
         Assert.Equal(3, empty.Id);
         Assert.False(empty.Ok);
         Assert.Equal("invalid handshake token", empty.Error);
 
-        var nonString = await client.SendRequestAsync(4, "hello", new { token = 123 });
+        await client.SendRequestOnlyAsync(4, "hello", new { token = 123 });
+        using (var c4 = new CancellationTokenSource(TestTimeout))
+            await harness.Time.WaitForScheduledTimerCountAsync(4, c4.Token);
+        harness.Time.Advance(TimeSpan.FromMilliseconds(1600));
+        var nonString = await client.ReadReplyAsync();
         Assert.Equal(4, nonString.Id);
         Assert.False(nonString.Ok);
         Assert.Equal("invalid handshake token", nonString.Error);
@@ -453,6 +469,84 @@ public sealed class AgentServerTests
     }
 
     [Fact]
+    public async Task Hello_AfterMaxFailedAttempts_DisconnectsClient()
+    {
+        var policy = new AgentPolicy { Token = "secret-token" };
+        await using var harness = await ServerHarness.StartAsync(policy);
+        using var client = await harness.ConnectAsync();
+
+        for (int attempt = 1; attempt <= AgentServer.MaxFailedAuthAttempts; attempt++)
+        {
+            await client.SendRequestOnlyAsync(attempt, "hello", new { token = "wrong" });
+            using var waitCts = new CancellationTokenSource(TestTimeout);
+            await harness.Time.WaitForScheduledTimerCountAsync(attempt, waitCts.Token);
+            harness.Time.Advance(TimeSpan.FromMilliseconds(AgentServer.MaxAuthFailureDelayMs));
+            var reply = await client.ReadReplyAsync();
+            Assert.Equal(attempt, reply.Id);
+            Assert.False(reply.Ok);
+            Assert.Equal("invalid handshake token", reply.Error);
+        }
+
+        await client.ExpectDisconnectAsync();
+        await harness.WaitForSessionDisposedAsync(1);
+    }
+
+    [Fact]
+    public async Task OversizedLine_ReturnsErrorAndDisconnects()
+    {
+        await using var harness = await ServerHarness.StartAsync(new AgentPolicy());
+        using var client = await harness.ConnectAsync();
+
+        string oversized = new string('a', AgentServer.MaxRequestLineLength + 16);
+        await client.SendRawNoNewlineAsync(oversized);
+        var reply = await client.ReadReplyAsync();
+
+        Assert.Equal(0, reply.Id);
+        Assert.False(reply.Ok);
+        Assert.NotNull(reply.Error);
+        Assert.Contains("maximum length", reply.Error);
+        await client.ExpectDisconnectAsync();
+    }
+
+    [Fact]
+    public async Task BoundedLineReader_HandlesSplitCrLfAndMultipleLines()
+    {
+        var reader = new AgentServer.BoundedLineReader(new StringReader("one\r\ntwo\nthree"), 16);
+        var r1 = await reader.ReadLineAsync(CancellationToken.None);
+        var r2 = await reader.ReadLineAsync(CancellationToken.None);
+        var r3 = await reader.ReadLineAsync(CancellationToken.None);
+        var r4 = await reader.ReadLineAsync(CancellationToken.None);
+
+        Assert.Equal(new AgentServer.BoundedLineResult("one", false), r1);
+        Assert.Equal(new AgentServer.BoundedLineResult("two", false), r2);
+        Assert.Equal(new AgentServer.BoundedLineResult("three", false), r3);
+        Assert.Equal(new AgentServer.BoundedLineResult(null, false), r4);
+    }
+
+    [Theory]
+    [InlineData(double.NaN, 0.5)]
+    [InlineData(0.5, double.NaN)]
+    [InlineData(double.PositiveInfinity, 0.5)]
+    [InlineData(0.5, double.NegativeInfinity)]
+    public void ScaleNormalisedPoint_RejectsNonFiniteCoordinates(double nx, double ny)
+    {
+        Assert.Throws<ArgumentException>(() =>
+            AgentServer.ScaleNormalisedPoint(nx, ny, 0, 0, 1920, 1080));
+    }
+
+    [Fact]
+    public async Task Move_RejectsNonNumericOrInfiniteCoordinates()
+    {
+        await using var harness = await ServerHarness.StartAsync(new AgentPolicy());
+        using var client = await harness.ConnectAsync();
+
+        var nonNumeric = await client.SendRequestAsync(1, "move", new { x = "bad", y = 0.5 });
+        Assert.False(nonNumeric.Ok);
+        Assert.Equal("coordinates must be finite numbers", nonNumeric.Error);
+        Assert.Equal(0, harness.Input.CallCount);
+    }
+
+    [Fact]
     public async Task Dispose_CancelsPendingSleepDelayPromptly()
     {
         await using var harness = await ServerHarness.StartAsync(new AgentPolicy());
@@ -622,6 +716,13 @@ public sealed class AgentServerTests
         {
             using var timeoutCts = new CancellationTokenSource(TestTimeout);
             await _writer.WriteLineAsync(line.AsMemory(), timeoutCts.Token);
+        }
+
+        public async Task SendRawNoNewlineAsync(string content)
+        {
+            using var timeoutCts = new CancellationTokenSource(TestTimeout);
+            await _writer.WriteAsync(content.AsMemory(), timeoutCts.Token);
+            await _writer.FlushAsync(timeoutCts.Token);
         }
 
         public Task SendRequestOnlyAsync(long id, string op, object? args = null)

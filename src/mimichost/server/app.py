@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
+import hmac
+import logging
 import math
+import os
 import threading
 from collections import OrderedDict
 from datetime import date
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
@@ -29,6 +33,10 @@ from mimichost.settings import (
 from mimichost.telemetry import score_plans, verdict
 
 STATIC = Path(__file__).parent / "static"
+logger = logging.getLogger(__name__)
+
+_DEFAULT_ALLOWED_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
+_PUBLIC_API_PATHS: frozenset[str] = frozenset({"/api/health"})
 
 app = FastAPI(
     title="MimicHost",
@@ -36,6 +44,131 @@ app = FastAPI(
     description="Neuromorphic Windows telemetry & persona simulation engine",
 )
 app.mount("/static", StaticFiles(directory=STATIC), name="static")
+
+
+def _parse_host_header(raw: str) -> tuple[str, int | None] | None:
+    """Parse an HTTP Host header into ``(hostname, port)`` or ``None`` if invalid."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None
+    if any(ch in cleaned for ch in (" ", "\t", "\r", "\n", "\x00", "@", "/", "\\", "?", "#")):
+        return None
+    port: int | None = None
+    if cleaned.startswith("["):
+        end = cleaned.find("]")
+        if end <= 1:
+            return None
+        host = cleaned[1:end].lower()
+        rest = cleaned[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return None
+            port = int(rest[1:])
+            if not (1 <= port <= 65535):
+                return None
+        return (host, port)
+    if cleaned.count(":") > 1:
+        return None
+    if ":" in cleaned:
+        host_part, port_part = cleaned.split(":", 1)
+        if not host_part or not port_part.isdigit():
+            return None
+        port = int(port_part)
+        if not (1 <= port <= 65535):
+            return None
+        host = host_part.lower().rstrip(".")
+    else:
+        host = cleaned.lower().rstrip(".")
+    return (host, port) if host else None
+
+
+def _allowed_hosts() -> frozenset[str]:
+    configured = getattr(app.state, "allowed_hosts", None)
+    if configured is not None:
+        return frozenset(str(h).strip().lower().strip("[]").rstrip(".") for h in configured if str(h).strip())
+    env_hosts = os.environ.get("MIMICHOST_ALLOWED_HOSTS", "").strip()
+    if env_hosts:
+        parsed = {
+            part.strip().lower().strip("[]").rstrip(".")
+            for part in env_hosts.split(",")
+            if part.strip()
+        }
+        return frozenset(parsed) if parsed else _DEFAULT_ALLOWED_HOSTS
+    return _DEFAULT_ALLOWED_HOSTS
+
+
+def _configured_api_token() -> str | None:
+    state_token = getattr(app.state, "api_token", None)
+    if state_token is not None:
+        cleaned = str(state_token).strip()
+        return cleaned or None
+    env_token = os.environ.get("MIMICHOST_API_TOKEN", "").strip()
+    return env_token or None
+
+
+def _extract_presented_token(request: Request) -> str | None:
+    auth_header = request.headers.get("authorization", "").strip()
+    if auth_header:
+        scheme, _, value = auth_header.partition(" ")
+        if scheme.lower() == "bearer" and value.strip():
+            return value.strip()
+        return None
+    token_header = request.headers.get("x-mimichost-token", "").strip()
+    return token_header or None
+
+
+def _origin_matches_host(origin: str, host: str, port: int | None) -> bool:
+    cleaned = origin.strip()
+    if not cleaned or cleaned.lower() == "null":
+        return False
+    parsed = urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    if parsed.username is not None or parsed.password is not None:
+        return False
+    origin_host = parsed.hostname.lower().rstrip(".")
+    if origin_host != host:
+        return False
+    default_port = 80 if parsed.scheme == "http" else 443
+    origin_port = parsed.port if parsed.port is not None else default_port
+    effective_host_port = port if port is not None else default_port
+    return origin_port == effective_host_port
+
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next: Any) -> Any:
+    raw_host = request.headers.get("host", "")
+    parsed_host = _parse_host_header(raw_host)
+    if parsed_host is None:
+        return JSONResponse(status_code=403, content={"error": "invalid host header"})
+    host, port = parsed_host
+    client_host = request.client.host if request.client is not None else ""
+    is_test_client = host == "testserver" and client_host == "testclient"
+    if host not in _allowed_hosts() and not is_test_client:
+        return JSONResponse(status_code=403, content={"error": "forbidden host header"})
+
+    path = request.url.path
+    if path.startswith("/api/"):
+        sec_fetch_site = request.headers.get("sec-fetch-site", "").strip().lower()
+        if sec_fetch_site == "cross-site":
+            return JSONResponse(status_code=403, content={"error": "cross-site request forbidden"})
+        origin = request.headers.get("origin")
+        if origin is not None and not _origin_matches_host(origin, host, port):
+            return JSONResponse(status_code=403, content={"error": "cross-origin request forbidden"})
+
+        token = _configured_api_token()
+        if token is not None and path not in _PUBLIC_API_PATHS:
+            presented = _extract_presented_token(request)
+            if presented is None or not hmac.compare_digest(
+                presented.encode("utf-8"), token.encode("utf-8")
+            ):
+                return JSONResponse(
+                    status_code=401,
+                    content={"error": "authentication required"},
+                    headers={"WWW-Authenticate": "Bearer"},
+                )
+
+    return await call_next(request)
 
 #: In-process registry with LRU bounds and thread safety.
 MAX_RUNS_IN_MEMORY = 64
@@ -98,8 +231,8 @@ def _store_run(plan: RunPlan, persona: Persona) -> None:
 
 class SimulateRequest(BaseModel):
     persona_id: str | None = None
-    seed: int | None = None
-    run_seed: int | None = None
+    seed: int | None = Field(default=None, ge=0)
+    run_seed: int | None = Field(default=None, ge=0)
     hours: float | None = Field(default=None, gt=0.02, le=10.0)
     day: str | None = None
     include_distractions: bool | None = None
@@ -108,7 +241,7 @@ class SimulateRequest(BaseModel):
 class ScoreRequest(BaseModel):
     run_id: str
     baseline_run_id: str | None = None
-    baseline_seed: int | None = None
+    baseline_seed: int | None = Field(default=None, ge=0)
     baseline_hours: float | None = Field(default=None, gt=0.02, le=10.0)
 
 
@@ -291,7 +424,7 @@ def reset_settings_endpoint(req: SettingsResetRequest) -> dict[str, Any]:
 
 
 @app.get("/api/personas")
-def personas(seed: int | None = None, count: int = 6) -> dict[str, Any]:
+def personas(seed: int | None = Query(default=None, ge=0), count: int = 6) -> dict[str, Any]:
     effective_seed = seed if seed is not None else _effective_settings().settings.general.default_seed
     cohort = PersonaFactory(seed=effective_seed).cohort(max(2, min(12, count)))
     for p in cohort:
@@ -310,7 +443,18 @@ def simulate(req: SimulateRequest) -> dict[str, Any]:
         else s.general.include_distractions
     )
     p = _get_persona(req.persona_id, seed)
-    day = date.fromisoformat(req.day) if req.day else _next_workday(p)
+    if req.day is not None:
+        raw_day = req.day.strip()
+        if not raw_day:
+            raise HTTPException(400, "invalid day ''; expected YYYY-MM-DD")
+        try:
+            day = date.fromisoformat(raw_day)
+        except ValueError as exc:
+            raise HTTPException(
+                400, f"invalid day {req.day!r}; expected YYYY-MM-DD"
+            ) from exc
+    else:
+        day = _next_workday(p)
     cfg = SimulationConfig(
         desktop=(s.general.desktop_width, s.general.desktop_height),
         include_distractions=include_distractions,
@@ -364,7 +508,10 @@ def score(req: ScoreRequest) -> dict[str, Any]:
 
 
 @app.get("/api/demo")
-def demo(hours: float | None = None, seed: int | None = None) -> dict[str, Any]:
+def demo(
+    hours: float | None = Query(default=None, gt=0.02, le=10.0),
+    seed: int | None = Query(default=None, ge=0),
+) -> dict[str, Any]:
     """One call that builds a persona, simulates, scores and returns everything."""
     s = _effective_settings().settings
     effective_hours = hours if hours is not None else s.general.default_hours
@@ -410,4 +557,5 @@ def runs() -> dict[str, Any]:
 
 @app.exception_handler(Exception)
 async def unhandled(_request: Any, exc: Exception) -> JSONResponse:  # pragma: no cover
-    return JSONResponse(status_code=500, content={"error": str(exc)})
+    logger.exception("Unhandled dashboard API error", exc_info=exc)
+    return JSONResponse(status_code=500, content={"error": "internal server error"})
