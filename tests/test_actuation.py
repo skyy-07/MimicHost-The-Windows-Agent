@@ -67,8 +67,9 @@ class TestSafetyPolicy:
             policy.check_launch("chrome.exe")
 
     def test_allow_list_enforced(self) -> None:
-        policy = SafetyPolicy(allowed_executables=frozenset({"chrome.exe"}), allow_launch=True)
-        policy.check_launch(r"C:\Program Files\Google\Chrome\Application\chrome.exe")
+        chrome = r"C:\Program Files\Google\Chrome\Application\chrome.exe"
+        policy = SafetyPolicy(allowed_executables=frozenset({chrome}), allow_launch=True)
+        policy.check_launch(chrome)
         with pytest.raises(PermissionError):
             policy.check_launch(r"C:\Windows\System32\cmd.exe")
 
@@ -120,7 +121,8 @@ class TestReplay:
         plan = _plan([InputEvent(t_ms=0, kind=InputKind.APP_LAUNCH, app="browser")], persona)
         backend = DryRunBackend()
         policy = SafetyPolicy(
-            allowed_executables=frozenset({"chrome.exe"}), allow_launch=True
+            allowed_executables=frozenset({r"C:\Program Files\Google\Chrome\Application\chrome.exe"}),
+            allow_launch=True,
         )
         stats = replay_plan(plan, backend, persona=persona, speed=0, policy=policy)
         assert stats.launches == 1
@@ -452,3 +454,35 @@ class TestRecordingBackendTraceCapture:
         trace = rec.build_session_trace()
         assert any(ev.t_ms == pytest.approx(50.0) and ev.target is not None for ev in trace.events)
         assert any(ev.t_ms == pytest.approx(0.0) and ev.kind.value == "mouse_move" for ev in trace.events)
+
+
+class TestSafetyPolicyCanonicalPaths:
+    def test_requires_canonical_full_path_and_rejects_unc_and_spoofing(self) -> None:
+        system_notepad = r"C:\Windows\System32\notepad.exe"
+        policy = SafetyPolicy(
+            allowed_executables=frozenset({system_notepad}),
+            allow_launch=True,
+        )
+        policy.check_launch(system_notepad)
+        policy.check_launch("C:/Windows/System32/NOTEPAD.EXE")
+        policy.check_launch(r"C:\Windows\SysWOW64\..\System32\notepad.exe")
+
+        with pytest.raises(PermissionError, match="not in the allow-list"):
+            policy.check_launch(r"C:\Temp\notepad.exe")
+        with pytest.raises(PermissionError, match="not in the allow-list"):
+            policy.check_launch(r"C:\Windows\System32\..\..\Temp\notepad.exe")
+        with pytest.raises(PermissionError, match="not in the allow-list"):
+            policy.check_launch("notepad.exe")
+        with pytest.raises(PermissionError, match="UNC or device path"):
+            policy.check_launch(r"\\evil\share\notepad.exe")
+        with pytest.raises(PermissionError, match="UNC or device path"):
+            policy.check_launch(r"\\?\C:\Windows\System32\notepad.exe")
+
+    def test_bare_allow_list_entry_does_not_allow_arbitrary_directory(self) -> None:
+        policy = SafetyPolicy(
+            allowed_executables=frozenset({"notepad.exe"}),
+            allow_launch=True,
+        )
+        policy.check_launch("notepad.exe")
+        with pytest.raises(PermissionError, match="not in the allow-list"):
+            policy.check_launch(r"C:\Temp\notepad.exe")

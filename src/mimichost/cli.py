@@ -21,6 +21,7 @@ from mimichost.actuation import (
     DryRunBackend,
     RecordingBackend,
     SafetyPolicy,
+    canonicalise_executable,
     replay_plan,
 )
 from mimichost.learning import LearningConfig, LearningCycleRecord, SelfLearningLoop
@@ -226,7 +227,7 @@ def _auto_ingest_trace(trace_path: Path, workspace: Path) -> LearningCycleRecord
 
 
 def _executable_name(path: str) -> str:
-    return path.replace("/", "\\").rsplit("\\", 1)[-1].lower()
+    return canonicalise_executable(path)
 
 
 def _replay_safety_policy(

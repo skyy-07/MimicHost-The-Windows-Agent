@@ -28,13 +28,15 @@ public sealed class ProcessLauncherTests : IDisposable
     }
 
     [Fact]
-    public void ResolveExecutable_AbsolutePath_ReturnsInputVerbatim()
+    public void ResolveExecutable_AbsolutePath_ChecksExistenceAndCanonicalises()
     {
         string existing = CreateFile(Path.Combine(_tempDir, "abs-tool.exe"));
         string missing = Path.Combine(_tempDir, "does-not-exist.exe");
 
         Assert.Equal(existing, ProcessLauncher.ResolveExecutable(existing));
-        Assert.Equal(missing, ProcessLauncher.ResolveExecutable(missing));
+        Assert.Null(ProcessLauncher.ResolveExecutable(missing));
+        Assert.Null(ProcessLauncher.ResolveExecutable(@"\\evil\share\abs-tool.exe"));
+        Assert.Null(ProcessLauncher.ResolveExecutable(@"\\?\C:\Windows\System32\notepad.exe"));
     }
 
     [Fact]

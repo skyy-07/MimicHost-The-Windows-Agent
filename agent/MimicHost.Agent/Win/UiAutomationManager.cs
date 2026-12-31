@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Windows.Automation;
 
@@ -28,30 +29,55 @@ public static class UiAutomationManager
 
     public sealed record InvokeResult(bool Invoked, string Method, UiElementInfo Element);
 
-    public static List<UiElementInfo> ListTree(long? hwnd = null, int maxDepth = 4, int maxNodes = 200)
+    internal const int DefaultFindMaxNodes = 500;
+    internal const int MaxFindMaxNodes = 2000;
+    internal const int DefaultFindTimeoutMs = 2000;
+    internal const int MaxFindTimeoutMs = 10_000;
+    internal const int DefaultListTreeTimeoutMs = 2000;
+
+    internal static bool WithinBudget(
+        int visited,
+        int nodeLimit,
+        long elapsedMs,
+        long timeoutMs) =>
+        visited < nodeLimit && elapsedMs < timeoutMs;
+
+    public static List<UiElementInfo> ListTree(
+        long? hwnd = null,
+        int maxDepth = 4,
+        int maxNodes = 200,
+        int timeoutMs = DefaultListTreeTimeoutMs)
     {
         int depthLimit = Math.Clamp(maxDepth, 1, 10);
         int nodeLimit = Math.Clamp(maxNodes, 1, 1000);
+        int timeoutLimit = Math.Clamp(timeoutMs, 50, MaxFindTimeoutMs);
         var root = ResolveRoot(hwnd);
         var results = new List<UiElementInfo>();
         if (root is null) return results;
 
+        var sw = Stopwatch.StartNew();
         var queue = new Queue<(AutomationElement Element, int Depth)>();
         queue.Enqueue((root, 0));
+        int visited = 0;
 
-        while (queue.Count > 0 && results.Count < nodeLimit)
+        while (queue.Count > 0 &&
+               results.Count < nodeLimit &&
+               WithinBudget(visited, nodeLimit * 2, sw.ElapsedMilliseconds, timeoutLimit))
         {
             var (current, depth) = queue.Dequeue();
+            visited++;
             var info = TryInspect(current, depth);
             if (info is not null)
             {
                 results.Add(info);
             }
 
-            if (depth >= depthLimit) continue;
+            if (depth >= depthLimit || sw.ElapsedMilliseconds >= timeoutLimit) continue;
 
             AutomationElement? child = SafeFirstChild(current);
-            while (child is not null && results.Count + queue.Count < nodeLimit * 2)
+            while (child is not null &&
+                   results.Count + queue.Count < nodeLimit * 2 &&
+                   sw.ElapsedMilliseconds < timeoutLimit)
             {
                 queue.Enqueue((child, depth + 1));
                 child = SafeNextSibling(child);
@@ -67,31 +93,42 @@ public static class UiAutomationManager
         string? controlType = null,
         long? hwnd = null,
         int maxDepth = 6,
-        int maxResults = 20)
+        int maxResults = 20,
+        int maxNodes = DefaultFindMaxNodes,
+        int timeoutMs = DefaultFindTimeoutMs)
     {
         int depthLimit = Math.Clamp(maxDepth, 1, 12);
         int resultLimit = Math.Clamp(maxResults, 1, 200);
+        int nodeLimit = Math.Clamp(maxNodes, 1, MaxFindMaxNodes);
+        int timeoutLimit = Math.Clamp(timeoutMs, 50, MaxFindTimeoutMs);
         var root = ResolveRoot(hwnd);
         var results = new List<UiElementInfo>();
         if (root is null) return results;
 
+        var sw = Stopwatch.StartNew();
         string? normType = NormaliseControlType(controlType);
         var queue = new Queue<(AutomationElement Element, int Depth)>();
         queue.Enqueue((root, 0));
+        int visited = 0;
 
-        while (queue.Count > 0 && results.Count < resultLimit)
+        while (queue.Count > 0 &&
+               results.Count < resultLimit &&
+               WithinBudget(visited, nodeLimit, sw.ElapsedMilliseconds, timeoutLimit))
         {
             var (current, depth) = queue.Dequeue();
+            visited++;
             var info = TryInspect(current, depth);
             if (info is not null && Matches(info, name, automationId, normType))
             {
                 results.Add(info);
             }
 
-            if (depth >= depthLimit) continue;
+            if (depth >= depthLimit || sw.ElapsedMilliseconds >= timeoutLimit) continue;
 
             AutomationElement? child = SafeFirstChild(current);
-            while (child is not null)
+            while (child is not null &&
+                   visited + queue.Count < nodeLimit * 2 &&
+                   sw.ElapsedMilliseconds < timeoutLimit)
             {
                 queue.Enqueue((child, depth + 1));
                 child = SafeNextSibling(child);
@@ -164,28 +201,38 @@ public static class UiAutomationManager
         string? name,
         string? automationId,
         string? controlType,
-        long? hwnd)
+        long? hwnd,
+        int maxNodes = DefaultFindMaxNodes,
+        int timeoutMs = DefaultFindTimeoutMs)
     {
+        int nodeLimit = Math.Clamp(maxNodes, 1, MaxFindMaxNodes);
+        int timeoutLimit = Math.Clamp(timeoutMs, 50, MaxFindTimeoutMs);
         var root = ResolveRoot(hwnd);
         if (root is null) return null;
 
+        var sw = Stopwatch.StartNew();
         string? normType = NormaliseControlType(controlType);
         var queue = new Queue<(AutomationElement Element, int Depth)>();
         queue.Enqueue((root, 0));
+        int visited = 0;
 
-        while (queue.Count > 0)
+        while (queue.Count > 0 &&
+               WithinBudget(visited, nodeLimit, sw.ElapsedMilliseconds, timeoutLimit))
         {
             var (current, depth) = queue.Dequeue();
+            visited++;
             var info = TryInspect(current, depth);
             if (info is not null && info.Enabled && Matches(info, name, automationId, normType))
             {
                 return (current, info);
             }
 
-            if (depth >= 8) continue;
+            if (depth >= 8 || sw.ElapsedMilliseconds >= timeoutLimit) continue;
 
             AutomationElement? child = SafeFirstChild(current);
-            while (child is not null)
+            while (child is not null &&
+                   visited + queue.Count < nodeLimit * 2 &&
+                   sw.ElapsedMilliseconds < timeoutLimit)
             {
                 queue.Enqueue((child, depth + 1));
                 child = SafeNextSibling(child);

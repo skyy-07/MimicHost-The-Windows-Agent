@@ -181,25 +181,50 @@ public static class ProcessLauncher
 
     internal static string? ResolveExecutable(string executable)
     {
-        if (Path.IsPathFullyQualified(executable))
+        if (string.IsNullOrWhiteSpace(executable))
         {
-            return executable;
+            return null;
         }
 
-        if (File.Exists(executable) &&
-            (Path.IsPathRooted(executable) ||
-             Path.HasExtension(executable) ||
-             executable.Contains(Path.DirectorySeparatorChar) ||
-             executable.Contains(Path.AltDirectorySeparatorChar)))
+        string trimmed = executable.Trim();
+        if (trimmed.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0)
         {
-            return Path.GetFullPath(executable);
+            return null;
+        }
+
+        if (AgentPolicy.IsUncOrDevicePath(trimmed))
+        {
+            return null;
+        }
+
+        if (Path.IsPathFullyQualified(trimmed))
+        {
+            if (!AgentPolicy.TryCanonicalisePath(trimmed, out string canonical))
+            {
+                return null;
+            }
+            return File.Exists(canonical) ? canonical : null;
+        }
+
+        if (File.Exists(trimmed) &&
+            (Path.IsPathRooted(trimmed) ||
+             Path.HasExtension(trimmed) ||
+             trimmed.Contains(Path.DirectorySeparatorChar) ||
+             trimmed.Contains(Path.AltDirectorySeparatorChar)))
+        {
+            string full = Path.GetFullPath(trimmed);
+            return AgentPolicy.IsUncOrDevicePath(full) ? null : full;
         }
 
         var buffer = new StringBuilder(32768);
-        uint len = SearchPath(null, executable, ".exe", (uint)buffer.Capacity, buffer, out _);
+        uint len = SearchPath(null, trimmed, ".exe", (uint)buffer.Capacity, buffer, out _);
         if (len > 0 && len < buffer.Capacity)
         {
-            return buffer.ToString();
+            string found = buffer.ToString();
+            if (AgentPolicy.TryCanonicalisePath(found, out string foundCanonical) && File.Exists(foundCanonical))
+            {
+                return foundCanonical;
+            }
         }
 
         return null;

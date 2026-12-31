@@ -63,8 +63,8 @@ A reply is `{"id": n, "ok": true, "data": {...}}` or
 | `launch` | `executable`, `arguments` | Policy-checked on both sides. |
 | `focus` | `match` | Brings the first visible window whose title contains `match` to the foreground. |
 | `screenshot` | optional `x`, `y`, `width`, `height` | Captures the virtual desktop (or a region) as base64 PNG plus screen geometry. |
-| `ui_tree` | optional `hwnd`, `max_depth`, `max_nodes` | Returns a bounded UIA control tree for the foreground/selected window. |
-| `ui_find` | `name`, `automation_id`, `control_type`, optional `hwnd`, `max_depth`, `max_results` | Finds matching UIA controls with bounding boxes and enabled/offscreen flags. |
+| `ui_tree` | optional `hwnd`, `max_depth`, `max_nodes`, `timeout_ms` | Returns a bounded UIA control tree (with time budget) for the foreground/selected window. |
+| `ui_find` | `name`, `automation_id`, `control_type`, optional `hwnd`, `max_depth`, `max_results`, `max_nodes`, `timeout_ms` | Finds matching UIA controls within node/queue/time budgets, with bounding boxes and enabled/offscreen flags. |
 | `ui_invoke` | selector fields | Invokes/toggles/selects a matching enabled UIA control via UIA patterns. |
 | `ui_set_text` | `text` + selector fields | Sets text through `ValuePattern`; fails if the control is read-only. |
 | `sleep` | `ms` | Agent-side wait, clamped to 60 s. |
@@ -110,11 +110,16 @@ Examples:
 # Minimal, safest live setup: input only, no process launching.
 MimicHost.Agent.exe --token "secret"
 
-# Allow the two applications the persona needs.
-MimicHost.Agent.exe --allow chrome.exe --allow outlook.exe --token "secret"
+# Allow the two applications the persona needs (canonical full paths).
+MimicHost.Agent.exe `
+    --allow "C:\Program Files\Google\Chrome\Application\chrome.exe" `
+    --allow "C:\Program Files\Microsoft Office\root\Office16\OUTLOOK.EXE" `
+    --token "secret"
 
 # Lab VM only: allow launching and ask the shell to create the process.
-MimicHost.Agent.exe --allow chrome.exe --spoof-parent --token "secret"
+MimicHost.Agent.exe `
+    --allow "C:\Program Files\Google\Chrome\Application\chrome.exe" `
+    --spoof-parent --token "secret"
 ```
 
 The agent refuses a non-loopback bind unless `--allow-remote` is supplied. Even
@@ -158,10 +163,13 @@ doing nothing.
 `launch` is the only operation that creates a process, and it is guarded three
 times:
 
-1. `SafetyPolicy.allow_launch` must be true and the executable must be in the
-   Python allow-list.
-2. The agent's `AgentPolicy.AllowLaunch` must be true and the executable must be
-   in the agent allow-list.
+1. `SafetyPolicy.allow_launch` must be true and the canonical executable path
+   must match the Python allow-list (UNC/device paths are always rejected, and
+   `C:\Temp\notepad.exe` will not match `C:\Windows\System32\notepad.exe`).
+2. The agent resolves the executable to an existing canonical full path (no
+   UNC/device paths, no control characters in arguments), checks
+   `AgentPolicy.AllowLaunch`, and verifies the resolved full path is in the
+   agent allow-list.
 3. The agent's session limit must not have expired.
 
 By default the agent uses `Process.Start` with `UseShellExecute = true`. That
@@ -255,7 +263,7 @@ touch /tmp/mimichost.stop
 | `Connection refused` | Agent not running, wrong port, or bound to a different interface. |
 | `handshake required` | Agent has `--token`; pass the same token to `AgentBackend`. |
 | `process launching is disabled` | Missing `--arm` / `--allow` on the Python side, or missing `--allow` on the agent. |
-| `'foo.exe' is not allow-listed` | The allow-list compares basenames, case-insensitively. |
+| `'foo.exe' is not allow-listed` | Allow-lists match canonical full paths (case-insensitively) and reject UNC/device paths and basename-only spoofing. |
 | Cursor lands on the wrong monitor | The plan was generated for a different virtual-desktop geometry; regenerate with the target desktop size. |
 | `no visible window matching ...` | `focus` matches window titles; launch the app first or use a broader substring. |
 | Agent exits immediately | Check that the port is free and that the bind address is loopback (or pass `--allow-remote` deliberately). |

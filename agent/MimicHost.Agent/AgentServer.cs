@@ -415,9 +415,10 @@ public sealed class AgentServer : IDisposable
                 long? hwnd = ArgNullableLong(request, "hwnd");
                 int maxDepth = ArgNullableInt(request, "max_depth") ?? 4;
                 int maxNodes = ArgNullableInt(request, "max_nodes") ?? 200;
+                int timeoutMs = ArgNullableInt(request, "timeout_ms") ?? UiAutomationManager.DefaultListTreeTimeoutMs;
                 return AgentReply.Success(request.Id, new()
                 {
-                    ["elements"] = UiAutomationManager.ListTree(hwnd, maxDepth, maxNodes),
+                    ["elements"] = UiAutomationManager.ListTree(hwnd, maxDepth, maxNodes, timeoutMs),
                 });
             }
 
@@ -429,7 +430,9 @@ public sealed class AgentServer : IDisposable
                     controlType: ArgString(request, "control_type"),
                     hwnd: ArgNullableLong(request, "hwnd"),
                     maxDepth: ArgNullableInt(request, "max_depth") ?? 6,
-                    maxResults: ArgNullableInt(request, "max_results") ?? 20);
+                    maxResults: ArgNullableInt(request, "max_results") ?? 20,
+                    maxNodes: ArgNullableInt(request, "max_nodes") ?? UiAutomationManager.DefaultFindMaxNodes,
+                    timeoutMs: ArgNullableInt(request, "timeout_ms") ?? UiAutomationManager.DefaultFindTimeoutMs);
                 return AgentReply.Success(request.Id, new() { ["elements"] = elements });
             }
 
@@ -490,8 +493,28 @@ public sealed class AgentServer : IDisposable
         string executable = ArgString(request, "executable")
             ?? throw new ArgumentException("executable is required");
         string arguments = ArgString(request, "arguments") ?? "";
+        if (arguments.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0)
+        {
+            return AgentReply.Failure(request.Id, "arguments must not contain control characters");
+        }
 
-        string? policyError = _policy.ValidateLaunch(executable);
+        if (!_policy.AllowLaunch)
+        {
+            return AgentReply.Failure(request.Id, "process launching is disabled (start the agent with --allow-launch)");
+        }
+
+        if (AgentPolicy.IsUncOrDevicePath(executable))
+        {
+            return AgentReply.Failure(request.Id, $"UNC or device path '{executable}' is not allowed");
+        }
+
+        string? resolved = ProcessLauncher.ResolveExecutable(executable);
+        if (resolved is null)
+        {
+            return AgentReply.Failure(request.Id, $"executable not found or disallowed: '{executable}'");
+        }
+
+        string? policyError = _policy.ValidateLaunch(resolved);
         if (policyError is not null)
         {
             return AgentReply.Failure(request.Id, policyError);
@@ -503,24 +526,24 @@ public sealed class AgentServer : IDisposable
             int? explorer = WindowManager.FindExplorerProcessId();
             if (explorer is int parent)
             {
-                pid = ProcessLauncher.LaunchWithParent(executable, arguments, parent);
+                pid = ProcessLauncher.LaunchWithParent(resolved, arguments, parent);
             }
             if (pid is null)
             {
-                Log($"parent-spoofed launch failed for '{executable}'; falling back to shell");
+                Log($"parent-spoofed launch failed for '{resolved}'; falling back to shell");
             }
         }
 
-        if (pid is null && ShellLauncher.Launch(executable, arguments))
+        if (pid is null && ShellLauncher.Launch(resolved, arguments))
         {
-            return AgentReply.Success(request.Id, new() { ["method"] = "shell" });
+            return AgentReply.Success(request.Id, new() { ["method"] = "shell", ["executable"] = resolved });
         }
 
         if (pid is null)
         {
             var info = new ProcessStartInfo
             {
-                FileName = executable,
+                FileName = resolved,
                 Arguments = arguments,
                 UseShellExecute = true,
             };
@@ -532,7 +555,7 @@ public sealed class AgentServer : IDisposable
             pid = process.Id;
         }
 
-        return AgentReply.Success(request.Id, new() { ["pid"] = pid, ["method"] = "createprocess" });
+        return AgentReply.Success(request.Id, new() { ["pid"] = pid, ["method"] = "createprocess", ["executable"] = resolved });
     }
 
     private Dictionary<string, object?> Info() => new()

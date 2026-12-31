@@ -1,3 +1,4 @@
+using System.IO;
 using System.Security.Cryptography;
 using System.Text;
 
@@ -18,6 +19,47 @@ public sealed class AgentPolicy
 
     public static AgentPolicy DenyAll { get; } = new();
 
+    public static bool IsUncOrDevicePath(string path)
+    {
+        string normalised = path.Trim().Replace('/', '\\');
+        return normalised.StartsWith(@"\\", StringComparison.Ordinal);
+    }
+
+    public static bool TryCanonicalisePath(string executable, out string canonical)
+    {
+        canonical = "";
+        if (string.IsNullOrWhiteSpace(executable))
+        {
+            return false;
+        }
+
+        string trimmed = executable.Trim();
+        if (trimmed.IndexOfAny(new[] { '\r', '\n', '\0' }) >= 0)
+        {
+            return false;
+        }
+
+        if (IsUncOrDevicePath(trimmed))
+        {
+            return false;
+        }
+
+        if (!Path.IsPathFullyQualified(trimmed))
+        {
+            return false;
+        }
+
+        try
+        {
+            canonical = Path.GetFullPath(trimmed);
+            return !IsUncOrDevicePath(canonical);
+        }
+        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+        {
+            return false;
+        }
+    }
+
     public string? ValidateLaunch(string executable)
     {
         if (!AllowLaunch)
@@ -25,21 +67,31 @@ public sealed class AgentPolicy
             return "process launching is disabled (start the agent with --allow-launch)";
         }
 
-        string name = executable.Replace('/', '\\');
-        int slash = name.LastIndexOf('\\');
-        if (slash >= 0) name = name[(slash + 1)..];
-
         if (Allowed.Count == 0)
         {
             return "no executables are allow-listed";
         }
 
-        if (!Allowed.Contains(name))
+        if (IsUncOrDevicePath(executable))
         {
-            return $"'{name}' is not allow-listed";
+            return $"UNC or device path '{executable}' is not allowed";
         }
 
-        return null;
+        if (!TryCanonicalisePath(executable, out string canonical))
+        {
+            return $"'{executable}' must be a canonical full path";
+        }
+
+        foreach (string entry in Allowed)
+        {
+            if (TryCanonicalisePath(entry, out string allowedCanonical) &&
+                string.Equals(canonical, allowedCanonical, StringComparison.OrdinalIgnoreCase))
+            {
+                return null;
+            }
+        }
+
+        return $"'{canonical}' is not allow-listed";
     }
 
     public string? ValidateToken(string? presented)

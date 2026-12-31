@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import contextlib
 import json
+import ntpath
+import posixpath
 import socket
 import time
 from abc import ABC, abstractmethod
@@ -42,8 +44,42 @@ __all__ = [
     "RecordingBackend",
     "SafetyPolicy",
     "ScreenStateTransitionError",
+    "canonicalise_executable",
     "replay_plan",
 ]
+
+
+def canonicalise_executable(raw: str) -> str:
+    """Normalise an executable path for strict allow-list comparison.
+
+    Rejects UNC/device paths (``\\\\server\\share\\...``, ``\\\\?\\...``,
+    ``\\\\.\\...``) and control characters.  Windows and POSIX absolute paths
+    keep their full directory prefix (with ``.``/``..`` resolved) so
+    allow-listing ``C:\\Windows\\System32\\notepad.exe`` never permits
+    ``C:\\Temp\\notepad.exe``.  Bare names remain bare names and only match
+    exact bare entries.
+    """
+    cleaned = raw.strip()
+    if not cleaned:
+        raise PermissionError("executable path must not be empty")
+    if any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        raise PermissionError("executable path must not contain control characters")
+    win = cleaned.replace("/", "\\")
+    if win.startswith("\\\\"):
+        raise PermissionError(f"UNC or device path {raw!r} is not allowed")
+    # Windows drive-letter path (e.g. C:\Windows\System32\notepad.exe)
+    if len(win) >= 3 and win[0].isalpha() and win[1] == ":" and win[2] == "\\":
+        norm = ntpath.normpath(win)
+        if norm.startswith("\\\\"):
+            raise PermissionError(f"UNC or device path {raw!r} is not allowed")
+        return norm.lower()
+    # POSIX absolute path (e.g. /usr/bin/env)
+    if cleaned.startswith("/"):
+        return posixpath.normpath(cleaned)
+    # Relative path with directory separator -> normalise without stripping dirs.
+    if "\\" in win:
+        return ntpath.normpath(win).lower()
+    return win.lower()
 
 
 # --------------------------------------------------------------------------- #
@@ -68,9 +104,12 @@ class SafetyPolicy:
     def check_launch(self, executable: str) -> None:
         if not self.allow_launch:
             raise PermissionError("process launching is disabled by the safety policy")
-        name = executable.replace("/", "\\").rsplit("\\", 1)[-1].lower()
-        if name not in self.allowed_executables:
-            raise PermissionError(f"{name!r} is not in the allow-list: {sorted(self.allowed_executables)}")
+        target = canonicalise_executable(executable)
+        allowed = {canonicalise_executable(entry) for entry in self.allowed_executables}
+        if target not in allowed:
+            raise PermissionError(
+                f"{target!r} is not in the allow-list: {sorted(allowed)}"
+            )
 
     def check_aborted(self) -> None:
         if self.kill_switch is not None and self.kill_switch.exists():

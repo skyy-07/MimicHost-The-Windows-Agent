@@ -320,7 +320,13 @@ class TestApprovalGateAndReplay:
         # Replay deterministically via DryRunBackend with safe allow-list.
         backend = DryRunBackend()
         policy = SafetyPolicy(
-            allowed_executables=frozenset({"acrobat.exe", "chrome.exe", "excel.exe"}),
+            allowed_executables=frozenset(
+                {
+                    r"C:\Program Files\Adobe\Acrobat DC\Acrobat\Acrobat.exe",
+                    r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+                    r"C:\Program Files\Microsoft Office\root\Office16\EXCEL.EXE",
+                }
+            ),
             allow_launch=True,
         )
         stats = replay_plan(plan_a, backend, persona=persona, speed=0.0, policy=policy)

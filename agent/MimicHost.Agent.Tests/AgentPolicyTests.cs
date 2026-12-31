@@ -31,24 +31,51 @@ public sealed class AgentPolicyTests
     }
 
     [Fact]
-    public void ValidateLaunch_EnforcesFlagAndAllowList()
+    public void ValidateLaunch_EnforcesFlagAndCanonicalAllowList()
     {
         Assert.Equal(
             "process launching is disabled (start the agent with --allow-launch)",
-            AgentPolicy.DenyAll.ValidateLaunch("notepad.exe"));
+            AgentPolicy.DenyAll.ValidateLaunch(@"C:\Windows\System32\notepad.exe"));
 
         var emptyAllow = new AgentPolicy { AllowLaunch = true };
-        Assert.Equal("no executables are allow-listed", emptyAllow.ValidateLaunch("notepad.exe"));
+        Assert.Equal(
+            "no executables are allow-listed",
+            emptyAllow.ValidateLaunch(@"C:\Windows\System32\notepad.exe"));
 
+        const string systemNotepad = @"C:\Windows\System32\notepad.exe";
+        var policy = new AgentPolicy
+        {
+            AllowLaunch = true,
+            Allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { systemNotepad },
+        };
+
+        Assert.Null(policy.ValidateLaunch(systemNotepad));
+        Assert.Null(policy.ValidateLaunch(@"C:\Windows\System32\NOTEPAD.EXE"));
+        Assert.Null(policy.ValidateLaunch("C:/Windows/System32/notepad.exe"));
+        Assert.Null(policy.ValidateLaunch(@"C:\Windows\SysWOW64\..\System32\notepad.exe"));
+
+        // Different directory with same basename must be rejected.
+        Assert.NotNull(policy.ValidateLaunch(@"C:\Temp\notepad.exe"));
+        Assert.NotNull(policy.ValidateLaunch(@"C:\Windows\System32\..\..\Temp\notepad.exe"));
+        // UNC / device paths must be rejected.
+        Assert.NotNull(policy.ValidateLaunch(@"\\evil\share\notepad.exe"));
+        Assert.NotNull(policy.ValidateLaunch(@"\\?\C:\Windows\System32\notepad.exe"));
+        // Bare name (not a canonical full path) must be rejected.
+        Assert.NotNull(policy.ValidateLaunch("notepad.exe"));
+        Assert.NotNull(policy.ValidateLaunch(@"C:\Windows\System32\cmd.exe"));
+    }
+
+    [Fact]
+    public void ValidateLaunch_BareAllowListEntry_DoesNotPermitArbitraryPaths()
+    {
         var policy = new AgentPolicy
         {
             AllowLaunch = true,
             Allowed = new HashSet<string>(StringComparer.OrdinalIgnoreCase) { "notepad.exe" },
         };
 
-        Assert.Null(policy.ValidateLaunch("notepad.exe"));
-        Assert.Null(policy.ValidateLaunch(@"C:\Windows\System32\NOTEPAD.EXE"));
-        Assert.Null(policy.ValidateLaunch("C:/Windows/System32/notepad.exe"));
-        Assert.Equal("'cmd.exe' is not allow-listed", policy.ValidateLaunch("cmd.exe"));
+        Assert.NotNull(policy.ValidateLaunch(@"C:\Temp\notepad.exe"));
+        Assert.NotNull(policy.ValidateLaunch(@"C:\Windows\System32\notepad.exe"));
+        Assert.NotNull(policy.ValidateLaunch("notepad.exe"));
     }
 }

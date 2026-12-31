@@ -10,6 +10,7 @@ from mimichost.actuation.base import (
     RecordingBackend,
     SafetyPolicy,
     ScreenStateTransitionError,
+    canonicalise_executable,
     replay_plan,
 )
 from mimichost.actuation.protocol import PROTOCOL_VERSION, AgentError, Reply, Request
@@ -26,5 +27,6 @@ __all__ = [
     "Request",
     "SafetyPolicy",
     "ScreenStateTransitionError",
+    "canonicalise_executable",
     "replay_plan",
 ]
